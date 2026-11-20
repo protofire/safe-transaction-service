@@ -165,6 +165,7 @@ class SafeMultisigConfirmationSerializer(serializers.Serializer):
                 raise ValidationError(f"Signature for owner={owner} is duplicated")
 
             signature_owners.append(owner)
+        self.multisig_transaction = multisig_transaction
         return signature
 
     def save(self, **kwargs):
@@ -178,17 +179,12 @@ class SafeMultisigConfirmationSerializer(serializers.Serializer):
             signature, safe_tx_hash, chain_id=chain_id
         )
         safe_owners = None
+        defaults_by_owner = {}
         for safe_signature in parsed_signatures:
             owner = safe_signature.owner
             if is_tron and hasattr(safe_signature, "_tron_eoa_fallback_owner"):
                 if safe_owners is None:
-                    try:
-                        multisig_tx = MultisigTransaction.objects.get(
-                            safe_tx_hash=safe_tx_hash
-                        )
-                        safe_owners = get_safe_owners(multisig_tx.safe)
-                    except MultisigTransaction.DoesNotExist:
-                        safe_owners = []
+                    safe_owners = get_safe_owners(self.multisig_transaction.safe)
                 if owner not in safe_owners:
                     fallback = safe_signature._tron_eoa_fallback_owner
                     if fallback in safe_owners:
@@ -199,15 +195,16 @@ class SafeMultisigConfirmationSerializer(serializers.Serializer):
                             owner,
                         )
                         owner = fallback
-            multisig_confirmation, created = MultisigConfirmation.objects.get_or_create(
-                multisig_transaction_hash=safe_tx_hash,
-                owner=owner,
-                defaults={
-                    "multisig_transaction_id": safe_tx_hash,
-                    "signature": safe_signature.export_signature(),
-                    "signature_type": safe_signature.signature_type.value,
-                },
-            )
+            defaults_by_owner[owner] = {
+                "signature": safe_signature.export_signature(),
+                "signature_type": safe_signature.signature_type.value,
+            }
+        for (
+            multisig_confirmation,
+            created,
+        ) in MultisigConfirmation.objects.get_or_create_for_transaction(
+            self.multisig_transaction, defaults_by_owner
+        ):
             logger.info(
                 f"Multisigconfirmation {'Created' if created else 'Updated'}",
                 extra={"extra_data": multisig_confirmation.to_dict()},
@@ -441,6 +438,7 @@ class SafeMultisigTransactionSerializer(SafeMultisigTxSerializer):
 
         ethereum_client = get_auto_ethereum_client()
         is_tron = ethereum_client.get_chain_id() in TRON_CHAIN_IDS
+        defaults_by_owner = {}
         for safe_signature in self.validated_data.get("parsed_signatures"):
             sig_owner = safe_signature.owner
             if (
@@ -458,23 +456,22 @@ class SafeMultisigTransactionSerializer(SafeMultisigTxSerializer):
                     )
                     sig_owner = fallback
             if sig_owner in self.validated_data["safe_owners"]:
-                multisig_confirmation, created = (
-                    MultisigConfirmation.objects.get_or_create(
-                        multisig_transaction_hash=safe_tx_hash,
-                        owner=sig_owner,
-                        defaults={
-                            "multisig_transaction": multisig_transaction,
-                            "signature": safe_signature.export_signature(),
-                            "signature_type": safe_signature.signature_type.value,
-                        },
-                    )
-                )
-                logger.info(
-                    f"MultisigConfirmation {'Created' if created else 'Updated'}",
-                    extra={
-                        "extra_data": multisig_confirmation.to_dict(),
-                    },
-                )
+                defaults_by_owner[sig_owner] = {
+                    "signature": safe_signature.export_signature(),
+                    "signature_type": safe_signature.signature_type.value,
+                }
+        for (
+            multisig_confirmation,
+            created,
+        ) in MultisigConfirmation.objects.get_or_create_for_transaction(
+            multisig_transaction, defaults_by_owner
+        ):
+            logger.info(
+                f"MultisigConfirmation {'Created' if created else 'Updated'}",
+                extra={
+                    "extra_data": multisig_confirmation.to_dict(),
+                },
+            )
         return multisig_transaction
 
 

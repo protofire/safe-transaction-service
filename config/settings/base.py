@@ -544,6 +544,12 @@ LOGGING = {
         "safe_transaction_service.history.tasks.index_erc20_events_task": {
             "level": ERC20_721_INDEXER_LOG_LEVEL,
         },
+        "safe_transaction_service.history.indexers.ethereum_indexer": {
+            "level": ERC20_721_INDEXER_LOG_LEVEL,
+        },
+        "safe_transaction_service.history.indexers.events_indexer": {
+            "level": ERC20_721_INDEXER_LOG_LEVEL,
+        },
         # PROXY_FACTORY_INDEXER_LOG_LEVEL
         "safe_transaction_service.history.indexers.proxy_factory_indexer": {
             "level": PROXY_FACTORY_INDEXER_LOG_LEVEL,
@@ -629,6 +635,9 @@ ETH_ZKSYNC_COMPATIBLE_NETWORK = env.bool(
 # events are indexed, so this TTL only matters for transfers the indexer cannot
 # see (e.g. native TRX sent to a Safe via Tron TransferContract emits no event).
 BALANCES_CACHE_SECONDS = env.int("BALANCES_CACHE_SECONDS", default=60 * 10)
+ETH_ALLOW_EMPTY_TRANSACTION_DATA = env.bool(
+    "ETH_ALLOW_EMPTY_TRANSACTION_DATA", default=False
+)  # Allow transactions with null data/input fields (required for some networks like Tempo)
 ETH_EVENTS_BLOCK_PROCESS_LIMIT = env.int(
     "ETH_EVENTS_BLOCK_PROCESS_LIMIT", default=50
 )  # Initial number of blocks to process together when searching for events. It will be auto increased. 0 == no limit.
