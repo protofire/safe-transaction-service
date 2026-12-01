@@ -7,6 +7,7 @@ from django.test import TestCase
 from safe_transaction_service.analytics.models import (
     AnalyticsSnapshot,
     DailyActiveOwner,
+    DailyActiveSafe,
     DailyMetric,
 )
 from safe_transaction_service.analytics.services.analytics_service import (
@@ -41,6 +42,8 @@ from safe_transaction_service.history.tests.factories import (
     SafeStatusFactory,
 )
 from safe_transaction_service.utils.redis import get_redis
+
+from .catchup_gate_fixture import SettledGateMixin
 
 
 class TestCalculateNativeBalancesFromDb(TestCase):
@@ -425,6 +428,108 @@ class TestActiveSafesTask(TestCase):
         )
 
 
+class TestSafesActiveInWindowRollupFirst(TestCase):
+    """`_safes_active_in_window` is rollup-first, mirroring
+    `_active_owners_in_window`.
+
+    Before this, it was the one of the two that computed from the live
+    `history_*` tables unconditionally, so the Redis window scalar it
+    populates and the `DailyActiveSafe` count the read path computes came
+    from two different sources and could legitimately disagree. Now that
+    the read path serves that Redis scalar ahead of the rollup on a
+    populated instance, the two must be the same number, which means this
+    helper has to read the rollup too.
+
+    The live three-leg scan stays as the cold-window fallback for a fresh
+    or un-backfilled instance, and says so in the log.
+    """
+
+    def setUp(self):
+        super().setUp()
+        get_redis().flushall()
+
+    def test_rollup_rows_answer_the_window_without_touching_the_live_path(self):
+        """Rollup populated: the count is a COUNT(DISTINCT safe_address)
+        over it and the ERC20 leg of the live path is never consulted.
+
+        The fixture seeds live activity the rollup does not know about, so
+        the two sources give different numbers (2 vs 1) — a regression to
+        the live path fails on the value as well as on the call assertion.
+        """
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from eth_account import Account
+
+        today = timezone.now().date()
+        addr1 = Account.create().address
+        addr2 = Account.create().address
+        DailyActiveSafe.objects.create(
+            date=today - timedelta(days=1), safe_address=addr1
+        )
+        # Same Safe on a second day — one distinct address, not two.
+        DailyActiveSafe.objects.create(
+            date=today - timedelta(days=2), safe_address=addr1
+        )
+        DailyActiveSafe.objects.create(
+            date=today - timedelta(days=2), safe_address=addr2
+        )
+        # Live activity absent from the rollup: the live path would say 1.
+        safe = SafeContractFactory()
+        MultisigTransactionFactory(safe=safe.address)
+
+        cutoff = timezone.now() - timezone.timedelta(days=7)
+        with patch(
+            "safe_transaction_service.analytics.tasks._erc20_active_safe_addrs",
+            return_value=set(),
+        ) as erc20_leg:
+            self.assertEqual(_safes_active_in_window(cutoff), 2)
+        erc20_leg.assert_not_called()
+
+    def test_cold_rollup_falls_back_to_the_live_three_leg_path(self):
+        """No rollup row covers the window — the live union still answers,
+        so a fresh instance keeps producing a number rather than a zero."""
+        from django.utils import timezone
+
+        safe = SafeContractFactory()
+        MultisigTransactionFactory(safe=safe.address)
+        self.assertEqual(DailyActiveSafe.objects.count(), 0)
+
+        cutoff = timezone.now() - timezone.timedelta(days=7)
+        with patch(
+            "safe_transaction_service.analytics.tasks._erc20_active_safe_addrs",
+            return_value=set(),
+        ) as erc20_leg:
+            self.assertEqual(_safes_active_in_window(cutoff), 1)
+        erc20_leg.assert_called_once()
+
+    def test_rollup_rows_outside_the_window_do_not_make_it_rollup_first(self):
+        """The cutoff gate is `date__gte`, not "the table has any row": a
+        rollup whose newest row predates the window is cold *for that
+        window* and must fall through to the live path."""
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from eth_account import Account
+
+        DailyActiveSafe.objects.create(
+            date=timezone.now().date() - timedelta(days=40),
+            safe_address=Account.create().address,
+        )
+        safe = SafeContractFactory()
+        MultisigTransactionFactory(safe=safe.address)
+
+        cutoff = timezone.now() - timezone.timedelta(days=7)
+        with patch(
+            "safe_transaction_service.analytics.tasks._erc20_active_safe_addrs",
+            return_value=set(),
+        ) as erc20_leg:
+            self.assertEqual(_safes_active_in_window(cutoff), 1)
+        erc20_leg.assert_called_once()
+
+
 class TestActiveOwnersTask(TestCase):
     """The rewritten compute_active_owners_task: two-step batched join."""
 
@@ -490,6 +595,48 @@ class TestUpsertDailyMetric(TestCase):
         self.assertEqual(int(row.native_value_wei), 1500)
         self.assertIsNotNone(row.computed_at)
 
+    def test_splits_executed_multisig_txs_by_api_attribution(self):
+        """`proposer` is written only by the proposal API, so the split
+        separates "created through this service's API" (`via_api`) from
+        "seen on-chain only" (`indexed_only`). The two columns must add
+        up to `multisig_txs_executed`."""
+        from django.utils import timezone
+
+        from eth_account import Account
+
+        safe = SafeContractFactory()
+        MultisigTransactionFactory(safe=safe.address, proposer=Account.create().address)
+        MultisigTransactionFactory(safe=safe.address, proposer=None)
+        MultisigTransactionFactory(safe=safe.address, proposer=None)
+
+        day_start = timezone.now() - timezone.timedelta(hours=1)
+        day_end = day_start + timezone.timedelta(days=1)
+        _upsert_daily_metric(day_start, day_end)
+
+        row = DailyMetric.objects.get(date=day_start.date())
+        self.assertEqual(row.multisig_txs_via_api, 1)
+        self.assertEqual(row.multisig_txs_indexed_only, 2)
+        self.assertEqual(
+            row.multisig_txs_via_api + row.multisig_txs_indexed_only,
+            row.multisig_txs_executed,
+        )
+
+    def test_api_attribution_split_is_honest_zero_when_no_blocks_in_window(self):
+        """No blocks in the window -> a real 0, not NULL: `_upsert_daily_metric`
+        only ever runs a window the catch-up gate has already accepted as
+        settled, so "no blocks" means the day was genuinely quiet, not
+        "not yet indexed" (see `_compute_daily_metric_core`)."""
+        from django.utils import timezone
+
+        day_start = timezone.now() + timezone.timedelta(days=365)
+        day_end = day_start + timezone.timedelta(days=1)
+        _upsert_daily_metric(day_start, day_end)
+
+        row = DailyMetric.objects.get(date=day_start.date())
+        self.assertEqual(row.multisig_txs_executed, 0)
+        self.assertEqual(row.multisig_txs_via_api, 0)
+        self.assertEqual(row.multisig_txs_indexed_only, 0)
+
     def test_idempotent_upsert(self):
         from django.utils import timezone
 
@@ -509,7 +656,7 @@ class TestUpsertDailyMetric(TestCase):
         self.assertGreaterEqual(refreshed.computed_at, first_computed_at)
 
 
-class TestComputeDailyMetricsTask(TestCase):
+class TestComputeDailyMetricsTask(SettledGateMixin, TestCase):
     """End-to-end task: the rolling-window cache refresh must populate the
     same Redis keys the read path consumes, and a per-day failure must not
     strand the rolling-window refresh that runs after the day loop."""
@@ -551,7 +698,7 @@ class TestComputeDailyMetricsTask(TestCase):
         )
 
 
-class TestBackfillDailyMetricsCommand(TestCase):
+class TestBackfillDailyMetricsCommand(SettledGateMixin, TestCase):
     """`manage.py backfill_daily_metrics` should upsert one DailyMetric row
     per day in the inclusive range, reusing the same task helper."""
 
@@ -775,9 +922,9 @@ class TestDailyRollupPopulators(TestCase):
 
     def test_compute_daily_tx_volume_preserves_core_columns(self):
         """When `_compute_daily_metric_core` has already written the row,
-        the tx-volume upsert must update ONLY the three new columns and
-        leave the executed-side counts alone (ON CONFLICT clause is
-        explicit about which fields to overwrite)."""
+        the tx-volume upsert must update ONLY its own columns and leave
+        the executed-side counts alone (ON CONFLICT clause is explicit
+        about which fields to overwrite)."""
         from safe_transaction_service.analytics.tasks import (
             _compute_daily_tx_volume,
         )
@@ -798,7 +945,11 @@ class TestDailyRollupPopulators(TestCase):
         _compute_daily_tx_volume(self.day_start, self.day_end)
         row = DailyMetric.objects.get(date=self.date_value)
         self.assertEqual(row.multisig_txs_proposed, 1)
-        # Executed-side columns untouched.
+        # Executed-side columns untouched — including the API-attribution
+        # split, which this populator must not write (the core upsert owns
+        # it, which is why the columns are nullable).
+        self.assertIsNone(row.multisig_txs_via_api)
+        self.assertIsNone(row.multisig_txs_indexed_only)
         self.assertEqual(row.multisig_txs_executed, 7)
         self.assertEqual(row.module_txs, 3)
         self.assertEqual(row.erc20_transfers, 11)

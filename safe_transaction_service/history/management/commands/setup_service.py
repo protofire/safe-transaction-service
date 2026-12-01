@@ -174,6 +174,14 @@ TASKS = [
         cron=CronDefinition(minute=0, hour=1),  # Daily at 01:00 - 0 1 * * *
     ),
     CeleryTaskConfiguration(
+        name="safe_transaction_service.analytics.tasks.analytics_catchup_task",
+        description=(
+            "Retry unsettled/failed DailyMetric days inside the catch-up "
+            "window (hourly at minute 20, after the 01:00 nightly task)"
+        ),
+        cron=CronDefinition(minute=20),  # Every hour at minute 20 - 20 * * * *
+    ),
+    CeleryTaskConfiguration(
         name="safe_transaction_service.analytics.tasks.compute_active_safes_task",
         description="Precompute active Safes for 7d/30d/90d (daily at 02:30)",
         cron=CronDefinition(minute=30, hour=2),  # Daily at 02:30 - 30 2 * * *
@@ -189,14 +197,64 @@ TASKS = [
         cron=CronDefinition(minute=0, hour=3),  # Daily at 03:00 - 0 3 * * *
     ),
     CeleryTaskConfiguration(
+        name="safe_transaction_service.analytics.tasks.compute_native_balance_rollup_task",
+        description=(
+            "Advance the incremental native-balance rollup (daily at 03:05, "
+            "ahead of compute_tvl_task so TVL reads a fresh one)"
+        ),
+        cron=CronDefinition(minute=5, hour=3),  # Daily at 03:05 - 5 3 * * *
+    ),
+    CeleryTaskConfiguration(
         name="safe_transaction_service.analytics.tasks.compute_tvl_task",
         description="Precompute TVL aggregates (daily at 03:15)",
         cron=CronDefinition(minute=15, hour=3),  # Daily at 03:15 - 15 3 * * *
     ),
     CeleryTaskConfiguration(
+        name="safe_transaction_service.analytics.tasks.compute_erc20_balance_rollup_task",
+        description=(
+            "Advance the incremental ERC-20 balance rollup (daily at 03:45, "
+            "after compute_tvl_task)"
+        ),
+        cron=CronDefinition(minute=45, hour=3),  # Daily at 03:45 - 45 3 * * *
+    ),
+    CeleryTaskConfiguration(
         name="safe_transaction_service.analytics.tasks.compute_safe_creations_task",
         description="Compute Safe creations day-grain time series (daily at 04:30)",
         cron=CronDefinition(minute=30, hour=4),  # 30 4 * * *
+    ),
+    CeleryTaskConfiguration(
+        name="safe_transaction_service.analytics.tasks.check_native_balance_drift_task",
+        description=(
+            "Sample the native-balance rollup against a from-scratch "
+            "recompute and report disagreement (every Sunday at 05:00)"
+        ),
+        cron=CronDefinition(minute=0, hour=5, day_of_week=0),  # 0 5 * * 0
+    ),
+    CeleryTaskConfiguration(
+        name="safe_transaction_service.analytics.tasks.check_erc20_balance_drift_task",
+        description=(
+            "Sample the ERC-20 balance rollup against a from-scratch "
+            "recompute and report disagreement (every Sunday at 05:15)"
+        ),
+        cron=CronDefinition(minute=15, hour=5, day_of_week=0),  # 15 5 * * 0
+    ),
+    CeleryTaskConfiguration(
+        name="safe_transaction_service.analytics.tasks.erc20_balance_backfill_watchdog_task",
+        description=(
+            "Redispatch a stalled `backfill_erc20_balances --celery` chain "
+            "(progress rows exist, heartbeat >15min stale, rollup lock "
+            "free; every 5 minutes)"
+        ),
+        cron=CronDefinition(minute="*/5"),  # Every 5 minutes - */5 * * * *
+    ),
+    CeleryTaskConfiguration(
+        name="safe_transaction_service.analytics.tasks.analytics_bootstrap_tick_task",
+        description=(
+            "Self-starting analytics bootstrap: daily metrics -> native "
+            "balances -> ERC-20 balances, one at a time, until a "
+            "completion marker is written (every 5 minutes)"
+        ),
+        cron=CronDefinition(minute="*/5"),  # Every 5 minutes - */5 * * * *
     ),
 ]
 

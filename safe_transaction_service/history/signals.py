@@ -67,11 +67,9 @@ def bind_confirmation(
         return None
 
     if sender == MultisigTransaction:
-        updated = (
-            MultisigConfirmation.objects.without_transaction()
-            .filter(multisig_transaction_hash=instance.safe_tx_hash)
-            .update(multisig_transaction=instance)
-        )
+        updated = MultisigConfirmation.objects.bindable_to_transaction(
+            instance.safe_tx_hash, instance.safe
+        ).update(multisig_transaction=instance)
         if updated:
             # Update modified on MultisigTransaction if at least one confirmation is added. Tx will now be trusted
             now = timezone.now()
@@ -88,17 +86,31 @@ def bind_confirmation(
             MultisigTransaction.objects.filter(
                 safe_tx_hash=instance.multisig_transaction_id
             ).update(modified=instance.created, trusted=True)
-        elif instance.multisig_transaction_hash:
-            MultisigTransaction.objects.filter(
-                safe_tx_hash=instance.multisig_transaction_hash
-            ).update(modified=instance.created, trusted=True)
+        elif instance.multisig_transaction_hash and instance.safe_address:
+            # Only a transaction of the Safe that approved it: the same safeTxHash on another Safe is not bound
+            same_safe_transaction = MultisigTransaction.objects.filter(
+                safe_tx_hash=instance.multisig_transaction_hash,
+                safe=instance.safe_address,
+            )
+            newly_trusted_transaction = same_safe_transaction.filter(
+                trusted=False
+            ).first()
+            same_safe_transaction.update(modified=instance.created, trusted=True)
             # Use a subquery so the FK update only runs if the MultisigTransaction
             # exists, regardless of whether the previous update changed any values
             MultisigConfirmation.objects.filter(pk=instance.pk).filter(
-                multisig_transaction_hash__in=MultisigTransaction.objects.filter(
-                    safe_tx_hash=instance.multisig_transaction_hash
-                ).values("safe_tx_hash")
+                multisig_transaction_hash__in=same_safe_transaction.values(
+                    "safe_tx_hash"
+                )
             ).update(multisig_transaction_id=instance.multisig_transaction_hash)
+            if newly_trusted_transaction:
+                # `update` sends no `post_save`: publish the transaction that just became
+                # trusted once, as when it is proposed trusted
+                newly_trusted_transaction.modified = instance.created
+                newly_trusted_transaction.trusted = True
+                _process_event(
+                    MultisigTransaction, newly_trusted_transaction, False, False
+                )
 
 
 @receiver(
