@@ -32,7 +32,7 @@ dependencies = [
     "psycopg[binary,pool]==3.3.4",
     "redis[hiredis]==7.4.1",
     "requests==2.34.2",
-    "safe-eth-py[django]==7.20.0",
+    "safe-eth-py[django]==7.29.1",
     "web3==7.16.0",
 ]
 
@@ -71,7 +71,7 @@ exclude-newer-package = { safe-eth-py = false }
 
 [tool.uv.sources]
 # Custom fork includes network configurations not present in the upstream package
-safe-eth-py = { git = "https://github.com/protofire/safe-eth-py.git", tag = "v7.20.0" }
+safe-eth-py = { git = "https://github.com/protofire/safe-eth-py.git", tag = "proto-v7.29.1" }
 
 [tool.ruff]
 line-length = 88

@@ -9,6 +9,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 import factory
+from eth_account import Account
 from hexbytes import HexBytes
 from safe_eth.eth import EthereumNetwork
 from safe_eth.eth.utils import fast_keccak_text
@@ -332,13 +333,16 @@ class TestSignals(SafeTestCaseMixin, TestCase):
         process_event signal handler emits PENDING_MULTISIG_TRANSACTION.
         """
         known_hash = to_0x_hex_str(fast_keccak_text("bind-test-tx-pending-event"))
+        safe_address = Account.create().address
 
         # Create the confirmation before the transaction exists (unlinked).
         # Mute signals so this creation doesn't interfere with the mock state.
+        # Only confirmations made on the Safe of the transaction are bound to it
         with factory.django.mute_signals(post_save):
             MultisigConfirmationFactory(
                 multisig_transaction=None,
                 multisig_transaction_hash=known_hash,
+                safe_address=safe_address,
             )
         send_event_mock.assert_not_called()
 
@@ -346,7 +350,7 @@ class TestSignals(SafeTestCaseMixin, TestCase):
         # find the orphaned confirmation, set trusted=True in the DB *and* on the
         # in-memory instance so process_event can emit the notification.
         MultisigTransactionFactory(
-            trusted=False, ethereum_tx=None, safe_tx_hash=known_hash
+            trusted=False, ethereum_tx=None, safe_tx_hash=known_hash, safe=safe_address
         )
 
         emitted_types = [
