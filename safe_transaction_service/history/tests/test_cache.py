@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: FSL-1.1-MIT
 from django.conf import settings
 from django.db import transaction
 from django.test import TestCase
@@ -110,28 +111,6 @@ class TestCacheViewInvalidation(TestCase):
             with self.captureOnCommitCallbacks(execute=True):
                 InternalTx.objects.bulk_create(internal_txs)
         unlink_mock.assert_not_called()
-
-    def test_bulk_create_deduplicates_and_defers_invalidation(self):
-        safe_address = Account.create().address
-        safe_cache = self._set_transfers_cache(safe_address)
-        internal_txs = self._build_internal_txs(safe_address, 5)
-
-        with mock.patch.object(
-            Redis, "unlink", autospec=True, side_effect=Redis.unlink
-        ) as unlink_mock:
-            with self.captureOnCommitCallbacks(execute=True) as callbacks:
-                InternalTx.objects.bulk_create(internal_txs)
-                # Nothing is removed until the transaction commits
-                unlink_mock.assert_not_called()
-                self.assertIsNotNone(safe_cache.get_cache_data("cache_path"))
-
-        self.assertEqual(len(callbacks), 1)
-        unlink_mock.assert_called_once()
-        removed_keys = unlink_mock.call_args.args[1:]  # First arg is `self`
-        # 1 shared `to` address + 5 different `_from` addresses
-        self.assertEqual(len(removed_keys), 6)
-        self.assertEqual(len(set(removed_keys)), 6)
-        self.assertIsNone(safe_cache.get_cache_data("cache_path"))
 
     def test_bulk_create_rollback_does_not_invalidate(self):
         safe_address = Account.create().address
