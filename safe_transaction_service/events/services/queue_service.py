@@ -12,6 +12,16 @@ from kombu.pools import producers
 
 logger = logging.getLogger(__name__)
 
+LOGGED_EVENT_FIELDS = ("type", "address", "safeTxHash", "chainId")
+
+
+def loggable_event(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Events can carry the content of transactions of a private queue (`to`, `data`,
+    `value`...), so only identifying fields are logged
+    """
+    return {key: payload[key] for key in LOGGED_EVENT_FIELDS if key in payload}
+
 
 class QueueService:
     def __init__(self):
@@ -105,7 +115,8 @@ class QueueService:
                     retry_policy={"max_retries": 1, "interval_start": 0},
                     serializer="raw",
                 )
-            logger.debug("Event sent with routing_key=%s: %s", routing_key, event)
+            # The routing key only holds identifying fields, unlike the event body
+            logger.debug("Event sent with routing_key=%s", routing_key)
             return True
         except OperationalError:
             logger.debug("Connection pool exhausted, buffering event")
@@ -124,7 +135,7 @@ class QueueService:
         event: bytes = orjson.dumps(payload)
         routing_key = self._build_routing_key(payload)
         if not self._try_publish(event, routing_key):
-            logger.debug("Adding %s to unsent messages", payload)
+            logger.debug("Adding %s to unsent messages", loggable_event(payload))
             self.unsent_events.append((event, routing_key))
             return 0
         return 1 + self.send_unsent_events()
@@ -162,7 +173,10 @@ class MockedQueueService:
     """Used when EVENTS_QUEUE_URL is not configured."""
 
     def send_event(self, event: dict[str, Any]) -> int:
-        logger.debug("MockedQueueService: Not sending event with payload %s", event)
+        logger.debug(
+            "MockedQueueService: Not sending event with payload %s",
+            loggable_event(event),
+        )
         return 0
 
 

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
-import hashlib
 import logging
 
-from django.db.models import Q
+from django.db.models import Q, QuerySet
 
 import django_filters
 from drf_spectacular.types import OpenApiTypes
@@ -31,6 +30,13 @@ from .models import (
     SafeLastStatus,
 )
 from .pagination import DummyPagination
+from .read_permit import (
+    PrivateQueueDetailMixin,
+    PrivateQueueHeadersMixin,
+    PrivateQueueQuerysetMixin,
+    get_weak_etag,
+    refuse_public_write,
+)
 from .services import BalanceServiceProvider, TransactionServiceProvider
 from .services.balance_service import Balance
 from .services.collectibles_service import CollectiblesServiceProvider
@@ -310,7 +316,7 @@ class SafeBalanceView(GenericAPIView):
 @extend_schema(
     tags=["transactions"],
 )
-class SafeMultisigTransactionDetailView(RetrieveAPIView):
+class SafeMultisigTransactionDetailView(PrivateQueueDetailMixin, RetrieveAPIView):
     """
     Returns a multi-signature transaction given its Safe transaction hash
     """
@@ -366,14 +372,14 @@ class SafeMultisigTransactionDetailView(RetrieveAPIView):
         """
         request.data["safe_tx_hash"] = safe_tx_hash
         serializer = serializers.SafeMultisigTransactionDeleteSerializer(
-            data=request.data
+            data=request.data, context=self.get_serializer_context()
         )
         serializer.is_valid(raise_exception=True)
         MultisigTransaction.objects.filter(safe_tx_hash=safe_tx_hash).delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class SafeMultisigTransactionListView(ListAPIView):
+class SafeMultisigTransactionListView(PrivateQueueQuerysetMixin, ListAPIView):
     filter_backends = (
         django_filters.rest_framework.DjangoFilterBackend,
         OrderingFilter,
@@ -394,15 +400,14 @@ class SafeMultisigTransactionListView(ListAPIView):
             .order_by("-nonce", "-created")
         )
 
-    def get_unique_nonce(self, address: str):
+    def get_unique_nonce(self, queryset: QuerySet[MultisigTransaction]) -> int:
         """
-        :param address:
+        :param queryset: Multisig Transactions of the Safe visible to the caller
         :return: Number of Multisig Transactions with different nonce
         """
         only_trusted = parse_boolean_query_param(
             self.request.query_params.get("trusted", True)
         )
-        queryset = MultisigTransaction.objects.filter(safe=address)
         if only_trusted:
             queryset = queryset.filter(trusted=True)
         return queryset.distinct("nonce").count()
@@ -449,7 +454,11 @@ class SafeMultisigTransactionListView(ListAPIView):
             )
 
         response = super().get(request, *args, **kwargs)
-        response.data["count_unique_nonce"] = self.get_unique_nonce(address)
+        response.data["count_unique_nonce"] = self.get_unique_nonce(
+            self.hide_private_queue_pending(
+                MultisigTransaction.objects.filter(safe=address)
+            )
+        )
         return response
 
     @extend_schema(
@@ -482,11 +491,15 @@ class SafeMultisigTransactionListView(ListAPIView):
                 },
             )
 
+        if refusal := refuse_public_write(request, address):
+            return refusal
+
         request.data["safe"] = address
         serializer = self.get_serializer(data=request.data)
         logger.info(
-            "Creating MultisigTransaction",
-            extra={"http_request": http_request_log(request, log_data=True)},
+            "Creating MultisigTransaction safe_tx_hash=%s",
+            request.data.get("contract_transaction_hash"),
+            extra={"http_request": http_request_log(request)},
         )
         if not serializer.is_valid():
             return Response(
@@ -497,7 +510,7 @@ class SafeMultisigTransactionListView(ListAPIView):
             return Response(status=status.HTTP_201_CREATED)
 
 
-class AllTransactionsListView(ListAPIView):
+class AllTransactionsListView(PrivateQueueHeadersMixin, ListAPIView):
     filter_backends = (
         django_filters.rest_framework.DjangoFilterBackend,
         OrderingFilter,
@@ -632,10 +645,7 @@ class AllTransactionsListView(ListAPIView):
             )
 
         response = super().get(request, *args, **kwargs)
-        response.setdefault(
-            "ETag",
-            "W/" + hashlib.md5(str(response.data["results"]).encode()).hexdigest(),
-        )
+        response.setdefault("ETag", get_weak_etag(response.data["results"]))
         return response
 
 

@@ -35,10 +35,14 @@ def process_event(
     if settings.DISABLE_SERVICE_EVENTS:
         return None
 
-    logger.debug("Start building payloads for created=%s object=%s", created, instance)
+    object_id = f"{sender.__name__}:{instance.pk}"
+    logger.debug("Start building payloads for created=%s object=%s", created, object_id)
     payloads = build_event_payload(sender, instance)
     logger.debug(
-        "End building payloads %s for created=%s object=%s", payloads, created, instance
+        "End building payloads %s for created=%s object=%s",
+        payloads,
+        created,
+        object_id,
     )
     for payload in payloads:
         if address := payload.get("address"):
@@ -46,7 +50,7 @@ def process_event(
                 "[%s] Triggering send_event task for created=%s object=%s",
                 address,
                 created,
-                instance,
+                object_id,
             )
             queue_service = get_queue_service()
             queue_service.send_event(payload)
@@ -54,5 +58,5 @@ def process_event(
             logger.debug(
                 "Event will not be sent for created=%s object=%s",
                 created,
-                instance,
+                object_id,
             )

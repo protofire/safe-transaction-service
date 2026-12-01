@@ -2165,6 +2165,29 @@ class SafeContractQuerySet(models.QuerySet):
         return queryset
 
 
+class PrivateQueueMode(models.TextChoices):
+    OFF = "off"
+    LINKS = "links"
+    SHARED = "shared"
+
+
+class PrivateQueueSafe(models.Model):
+    """Per-Safe private queue switch. It is only changed through the service key API."""
+
+    address = EthereumAddressBinaryField(primary_key=True)
+    mode = models.CharField(
+        max_length=10, choices=PrivateQueueMode.choices, default=PrivateQueueMode.OFF
+    )
+    enabled_at = models.DateTimeField(null=True, blank=True)
+    updated_by = EthereumAddressBinaryField(null=True, blank=True)
+    signature = HexV2Field(null=True, blank=True, default=None, max_length=65)
+    signed_timestamp = models.BigIntegerField(default=0)
+    modified = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.address} {self.mode}"
+
+
 class SafeContract(models.Model):
     """Represents a deployed Safe smart contract and its creation transaction."""
 

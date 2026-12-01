@@ -67,6 +67,18 @@ docker-compose build --force-rm
 docker-compose up
 ```
 
+### Private queue
+
+Private queue (per-Safe switch, only changed by a service key through `PUT /api/v1/safes/{address}/private-queue/`):
+- `PRIVATE_QUEUE_ENFORCEMENT`: `off` (default), `log` or `enforce`. Switching a Safe to `off` deletes its pending multisig transactions and messages only in `enforce` mode, in `log` mode it only logs what would be deleted.
+- For a Safe in `links` or `shared` mode, callers that are not entitled (no service key and no owner read permit, see below) do not see its pending multisig transactions, messages and pending 4337 operations at all: lists and `count`/`count_unique_nonce` leave them out, filters do not match them, and details, confirmations, signatures and `DELETE` answer as for a missing hash. Executed transactions are not affected. In `log` mode nothing is hidden and `private_queue_would_hide` is logged with `chainId`, `safe`, `route` and `count`.
+- `GET /api/v1/safes/{address}/private-queue/` returns `address`, `mode` (`off`, `links` or `shared`), `enabledAt`, `updatedBy`, `timestamp` and `modified`. A Safe without a record is `off` with `timestamp` 0.
+- `PUT` takes `mode`, `updatedBy`, `timestamp` and `signature`. A `timestamp` that is not greater than the stored one returns `409`.
+- Both methods need `Authorization: Bearer <service key>` (`TX_SERVICE_READ_SERVICE_KEYS`), any other caller gets `404`.
+- `private_queue_would_hide` in `log` mode is written only when a view cache misses (a cached response is served without logging), so the counts under-report the traffic.
+- Events: for a Safe in `links` or `shared` mode with `PRIVATE_QUEUE_ENFORCEMENT` `log` or `enforce`, the pending transaction, confirmation, delete and message events are replaced by a single `{"type": "PRIVATE_QUEUE_UPDATED", "address": <safe>, "chainId": <chain id>}` event, without `safeTxHash`, `to` or `owner`. Executed transaction events are not changed. Switching a Safe to `off` deletes its pending rows without per-transaction events and sends one `PRIVATE_QUEUE_UPDATED` after commit.
+- `PRIVATE_QUEUE_UPDATED` is published to the same fanout exchange as every other event, so every subscriber receives it and learns that the queue of that Safe was active. Check who is subscribed before enabling `log` or `enforce`.
+
 For more parameters check [base.py](config/settings/base.py) file.
 
 ### Setup for a custom network
@@ -95,6 +107,24 @@ Configure the parameters needed on `.env`. These parameters **need to be changed
 
 If you don't want to use `trace_filter` for the internal tx indexing and just rely on `trace_block`, set:
 - `ETH_INTERNAL_NO_FILTER=1`
+
+#### Private queue: read permits and caches
+
+Owners of a Safe with a private queue read its pending rows with `Authorization: Bearer <read permit>`,
+an EIP-712 `ReadPermit` signed by the owner:
+- `READ_PERMIT_DOMAIN_NAME`: EIP-712 domain name for read permits. Set a value per environment.
+- `READ_PERMIT_MAX_TTL_SECONDS` (default `86400`) and `READ_PERMIT_OWNERS_CACHE_SECONDS` (default `60`).
+- `TX_SERVICE_READ_SERVICE_KEYS`: comma-separated bearer tokens with full read access.
+
+When `PRIVATE_QUEUE_ENFORCEMENT` is `log` or `enforce` the service sets `Vary: Authorization` and `Cache-Control: private, no-store` on the pending-tx, message and 4337 endpoints. In `off` mode headers are unchanged.
+A shared HTTP cache or CDN must honour `Cache-Control` for these paths. Do not use nginx `proxy_ignore_headers Cache-Control`, and keep the CDN minimum TTL at 0. Purge entries cached before this change.
+With `no-store`, the list, detail and confirmations endpoints no longer send an automatic ETag, so there is no 304 reply.
+The all-transactions endpoints (v1 and v2) still send a quoted weak ETag (`W/"<md5>"`), so `If-None-Match` returns 304. They never list multisig transactions that were not sent to the network.
+
+Rollout notes for the private queue:
+- The gateway's tx-service API key must be listed in `TX_SERVICE_READ_SERVICE_KEYS`, otherwise every Safe on a `PRIVATE_QUEUE` chain fails closed in the gateway.
+- When changing `PRIVATE_QUEUE_ENFORCEMENT`, flush the `multisigtransactionsview:*` view-cache keys (belt and braces: the cache key already includes the enforcement mode).
+- Known limitation: pending 4337 SafeOperations are hidden while a Safe is private, but they are not deleted when it switches to `off`.
 
 For more parameters check [base.py](config/settings/base.py) file.
 

@@ -11,6 +11,14 @@ from rest_framework.generics import CreateAPIView, ListCreateAPIView, RetrieveAP
 from rest_framework.response import Response
 from safe_eth.eth.utils import fast_is_checksum_address
 
+from safe_transaction_service.history.read_permit import (
+    PrivateQueueDetailMixin,
+    PrivateQueueHeadersMixin,
+    PrivateQueueQuerysetMixin,
+    hides_pending,
+    not_found,
+)
+
 from . import pagination, serializers
 from .models import SafeMessage
 
@@ -23,7 +31,7 @@ class DisableCamelCaseForMessageRenderer(CamelCaseJSONRenderer):
     json_underscoreize = {"ignore_fields": ("message",)}
 
 
-class SafeMessageView(RetrieveAPIView):
+class SafeMessageView(PrivateQueueDetailMixin, RetrieveAPIView):
     """
     Returns detailed information on a message associated with a given message hash
     """
@@ -33,8 +41,11 @@ class SafeMessageView(RetrieveAPIView):
     serializer_class = serializers.SafeMessageResponseSerializer
     renderer_classes = (DisableCamelCaseForMessageRenderer,)
 
+    def get_private_queue_pending_safe(self, instance: SafeMessage):
+        return instance.safe
 
-class SafeMessageSignatureView(CreateAPIView):
+
+class SafeMessageSignatureView(PrivateQueueHeadersMixin, CreateAPIView):
     serializer_class = serializers.SafeMessageSignatureSerializer
 
     def get_serializer_context(self):
@@ -42,9 +53,10 @@ class SafeMessageSignatureView(CreateAPIView):
         if getattr(self, "swagger_fake_view", False):
             return context
 
-        context["safe_message"] = get_object_or_404(
-            SafeMessage, pk=self.kwargs["message_hash"]
-        )
+        safe_message = get_object_or_404(SafeMessage, pk=self.kwargs["message_hash"])
+        if hides_pending(self.request, safe_message.safe):
+            raise not_found(safe_message)
+        context["safe_message"] = safe_message
         return context
 
     @extend_schema(
@@ -63,7 +75,7 @@ class SafeMessageSignatureView(CreateAPIView):
         return Response(status=status.HTTP_201_CREATED)
 
 
-class SafeMessagesView(ListCreateAPIView):
+class SafeMessagesView(PrivateQueueQuerysetMixin, ListCreateAPIView):
     filter_backends = [
         django_filters.rest_framework.DjangoFilterBackend,
         OrderingFilter,
@@ -71,6 +83,7 @@ class SafeMessagesView(ListCreateAPIView):
     ordering = ["-created"]
     ordering_fields = ["created", "modified"]
     pagination_class = pagination.DefaultPagination
+    private_queue_pending_q = None
     parser_classes = (DisableCamelCaseForMessageParser,)
     renderer_classes = (DisableCamelCaseForMessageRenderer,)
 

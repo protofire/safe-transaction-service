@@ -7,7 +7,7 @@ from django.test import SimpleTestCase, TestCase
 
 from kombu import Connection, Exchange, Queue
 
-from ..services.queue_service import QueueService
+from ..services.queue_service import MockedQueueService, QueueService, loggable_event
 
 
 class TestQueueService(TestCase):
@@ -140,3 +140,37 @@ class TestBuildRoutingKey(SimpleTestCase):
         # Defensive: an unexpected/empty payload must still produce a valid
         # 3-segment routing key so the publish call does not crash.
         self.assertEqual(QueueService._build_routing_key({}), "_._._")
+
+
+class TestLoggableEvent(SimpleTestCase):
+    payload = {
+        "type": "PENDING_MULTISIG_TRANSACTION",
+        "address": "0x5aFE3855358E112B5647B952709E6165e1c1eEEe",
+        "safeTxHash": "0x" + "ab" * 32,
+        "chainId": "1",
+        "to": "0x" + "cd" * 20,
+        "data": "0xa9059cbb" + "ef" * 64,
+        "value": "1000",
+    }
+
+    def test_keeps_only_identifying_fields(self):
+        # Events of a private queue carry the transaction content: it is never logged
+        self.assertEqual(
+            loggable_event(self.payload),
+            {
+                "type": "PENDING_MULTISIG_TRANSACTION",
+                "address": "0x5aFE3855358E112B5647B952709E6165e1c1eEEe",
+                "safeTxHash": "0x" + "ab" * 32,
+                "chainId": "1",
+            },
+        )
+
+    def test_mocked_queue_service_does_not_log_content(self):
+        with self.assertLogs(
+            "safe_transaction_service.events.services.queue_service", level="DEBUG"
+        ) as cm:
+            MockedQueueService().send_event(self.payload)
+        logged = "\n".join(cm.output)
+        self.assertNotIn(self.payload["data"], logged)
+        self.assertNotIn(self.payload["to"], logged)
+        self.assertIn(self.payload["safeTxHash"], logged)

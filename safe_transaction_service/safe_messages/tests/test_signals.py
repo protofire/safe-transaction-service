@@ -75,3 +75,18 @@ class TestSafeMessageSignals(SafeTestCaseMixin, TestCase):
             "chainId": str(EthereumNetwork.GANACHE.value),
         }
         send_event_mock.assert_called_with(message_confirmation_payload)
+
+    @mock.patch.object(QueueService, "send_event")
+    def test_debug_logs_do_not_contain_message_content(
+        self, send_event_mock: MagicMock
+    ):
+        safe_address = self.deploy_test_safe().address
+        content = "private message content"
+        with self.assertLogs(
+            "safe_transaction_service.safe_messages.signals", level="DEBUG"
+        ) as logs:
+            safe_message = SafeMessageFactory(safe=safe_address, message=content)
+            SafeMessageConfirmationFactory(safe_message=safe_message)
+        output = " ".join(logs.output)
+        self.assertIn(f"SafeMessage:{safe_message.pk}", output)
+        self.assertNotIn(content[:15], output)

@@ -18,6 +18,7 @@ from safe_eth.safe.account_abstraction import SafeOperation as SafeOperationClas
 from safe_eth.safe.safe_signature import SafeSignature, SafeSignatureType
 from safe_eth.util.util import to_0x_hex_str
 
+from safe_transaction_service.history.read_permit import context_hides_pending
 from safe_transaction_service.utils.constants import SIGNATURE_LENGTH
 from safe_transaction_service.utils.ethereum import get_chain_id
 
@@ -352,6 +353,12 @@ class SafeOperationConfirmationSerializer(
             raise ValidationError(
                 f"SafeOperation with hash={safe_operation_hash_hex} does not exist"
             ) from None
+        if user_operation_model.ethereum_tx_id is None and context_hides_pending(
+            self.context, user_operation_model.sender
+        ):
+            raise ValidationError(
+                f"SafeOperation with hash={safe_operation_hash_hex} does not exist"
+            )
 
         # Parse valid owners from init code
         if user_operation_model.init_code:
