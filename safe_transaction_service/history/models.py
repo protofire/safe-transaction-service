@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 import datetime
 import json
 from collections.abc import Iterator, Sequence
@@ -42,7 +41,7 @@ from django.db.models.expressions import (
 )
 from django.db.models.functions import Coalesce
 from django.db.models.query import RawQuerySet
-from django.db.models.signals import Signal
+from django.db.models.signals import post_save
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -71,11 +70,11 @@ from safe_transaction_service.contracts.models import Contract
 from safe_transaction_service.utils.constants import (
     SIGNATURE_LENGTH as MAX_SIGNATURE_LENGTH,
 )
+from safe_transaction_service.utils.redis import defer_unlink
 
 from .constants import SAFE_PROXY_FACTORY_CREATION_EVENT_TOPIC
 from .utils import clean_receipt_log
 
-post_bulk_create = Signal()
 logger = getLogger(__name__)
 
 
@@ -156,23 +155,24 @@ class BulkCreateSignalMixin:
         result = super().bulk_create(
             objs, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
-        for obj in objs:
-            post_bulk_create.send(obj.__class__, instance=obj, created=True)
+        # Signal receivers remove view caches. Collect the keys and remove them once after commit,
+        # instead of doing Redis round trips for every object
+        with defer_unlink():
+            for obj in objs:
+                post_save.send(obj.__class__, instance=obj, created=True)
         return result
 
     def bulk_create_from_generator(
         self,
         objs: Iterator[Any],
-        batch_size: int = 25_000,
+        batch_size: int = 10_000,
         ignore_conflicts: bool = False,
     ) -> int:
         """
-                Implementation in Django is not ok, as it will do `objs = list(objs)`. If objects come from a generator
-                they will be brought to RAM. This approach is more RAM friendly.
-        ns.AddIndex(
-                    model_name='erc20transfer',
-                    index=models.Index(
-                :return: Count of inserted elements
+        Implementation in Django is not ok, as it will do `objs = list(objs)`. If objects come from a generator
+        they will be brought to RAM. This approach is more RAM friendly.
+
+        :return: Count of inserted elements
         """
         assert batch_size is not None and batch_size > 0
         iterator = iter(
@@ -2133,22 +2133,6 @@ class SafeContractManager(models.Manager):
         :return: Set of addresses that exist in SafeContract table
         """
         return set(self.filter(address__in=addresses).values_list("address", flat=True))
-
-    def upsert_from_ethereum_tx_hash(
-        self, address: ChecksumAddress, ethereum_tx_id: HexBytes
-    ) -> None:
-        """
-        Insert a new SafeContract or update ``ethereum_tx_id`` on conflict. Single query.
-
-        :param address: Safe contract address
-        :param ethereum_tx_id: Creation transaction hash
-        """
-        self.bulk_create(
-            [self.model(address=address, ethereum_tx_id=ethereum_tx_id)],
-            update_conflicts=True,
-            unique_fields=["address"],
-            update_fields=["ethereum_tx"],
-        )
 
 
 class SafeContractQuerySet(models.QuerySet):

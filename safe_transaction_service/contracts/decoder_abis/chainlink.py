@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 import json
 
 chainlink_token_abi = json.loads(

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from typing import Any
 
 from eth_account.messages import encode_defunct

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from django.urls import include, path
 
 from . import views

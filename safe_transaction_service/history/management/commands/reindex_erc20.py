@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from collections.abc import Sequence
 
 from eth_typing import ChecksumAddress

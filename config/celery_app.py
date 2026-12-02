@@ -1,10 +1,7 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
-from celery import Celery
-from celery.signals import setup_logging, task_postrun
+import os
 
-from safe_transaction_service.utils.database import (
-    close_unusable_or_obsolete_connections,
-)
+from celery import Celery
+from celery.signals import setup_logging
 
 
 @setup_logging.connect
@@ -28,22 +25,8 @@ def on_celery_setup_logging(**kwargs):
         dictConfig(settings.LOGGING)
 
 
-@task_postrun.connect
-def close_db_connections(**kwargs):
-    # Django's close_old_connections() is called automatically at the end of each web request
-    # via middleware signals, but Celery tasks have no equivalent lifecycle hook.
-    #
-    # Without this, connections acquired via pool.getconn() during a task are never returned
-    # to the psycopg3 pool via pool.putconn() — the pool exhausts its max_size slots and new
-    # tasks block until max_lifetime/max_idle timers recycle them.
-    #
-    # NOTE: Celery 5.x has built-in pool handling for Django 5.1+ (close_pool on worker
-    # process init — see https://docs.celeryq.dev/en/main/django/first-steps-with-django.html#django-connection-pool),
-    # but that only covers the fork/process-start path. With --pool=gevent there is no forking:
-    # all tasks run as greenlets inside a single process, so close_pool never fires and
-    # per-task connection cleanup must be handled explicitly here.
-    close_unusable_or_obsolete_connections()
-
+# set the default Django settings module for the 'celery' program.
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.local")
 
 app = Celery("safe_transaction_service")
 

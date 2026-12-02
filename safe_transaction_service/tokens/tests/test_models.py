@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from json import JSONDecodeError
 from unittest import mock
 from unittest.mock import MagicMock

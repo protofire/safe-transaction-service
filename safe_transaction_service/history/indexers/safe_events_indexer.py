@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 import datetime
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -36,7 +35,6 @@ from ..models import (
     SafeMasterCopy,
     SafeRelevantTransaction,
 )
-from ..services.event_service import set_safe_membership
 from .events_indexer import EventsIndexer
 
 logger = getLogger(__name__)
@@ -720,19 +718,6 @@ class SafeEventsIndexer(EventsIndexer):
 
         if not internal_tx:
             return []
-
-        # Annotate Safe membership so ether transfers only emit the directional event for the
-        # Safe side. The Safe is always `safe_address` (the event emitter): `SafeReceived` has
-        # to=safe (incoming only); an exec-tx ether transfer has _from=safe (outgoing only).
-        # A Safe->Safe transfer's incoming side is covered by the recipient's own SafeReceived.
-        for tx in (internal_tx, child_internal_tx):
-            if tx is not None:
-                set_safe_membership(
-                    tx,
-                    to_is_a_safe=tx.to == safe_address,
-                    from_is_a_safe=tx._from == safe_address,
-                )
-
         return [
             internal_tx,
             internal_tx_decoded,
@@ -836,7 +821,7 @@ class SafeEventsIndexer(EventsIndexer):
             if setup_event:
                 if not proxy_creation_event:
                     # SafeSetup without ProxyCreation means proxy was created in a previous block
-                    # ProxyCreation is also emitted when ProxyCreationL2 or ChainSpecificProxyCreationL2 are emitted on v1.5.0.
+                    # ProxyCreation is also emitted when ProxyCreationL2 or ChainSpecificProxyCreationL2 are emmited on v1.5.0.
                     logger.debug(
                         "[%s] Proxy was created in previous blocks, deleting the old InternalTx",
                         safe_address,
