@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 snapshot_delegate_registry_abi = [
     {
         "anonymous": False,

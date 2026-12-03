@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from logging import LogRecord
 
 from django.test import TestCase

@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 import logging
 import os
 from json import JSONDecodeError

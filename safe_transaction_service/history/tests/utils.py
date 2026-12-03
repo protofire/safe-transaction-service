@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 import functools
 import os
 from unittest.mock import MagicMock

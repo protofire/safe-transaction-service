@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 """
 Base settings to build other settings files upon.
 """
@@ -95,15 +94,6 @@ GUNICORN_WORKERS = gunicorn_workers
 # https://docs.djangoproject.com/en/dev/ref/settings/#databases
 # DB statements should timeout before Gunicorn, so this value must be less than WEB_WORKER_TIMEOUT on gunicorn.py
 DB_STATEMENT_TIMEOUT = env.int("DB_STATEMENT_TIMEOUT", 50_000)
-# Kills a statement waiting on a lock. Without this, a slow transaction holding a row lock causes other requests to
-# queue behind it — that queue can cascade into an outage. Must be lower than DB_STATEMENT_TIMEOUT.
-DB_LOCK_TIMEOUT = env.int("DB_LOCK_TIMEOUT", 5_000)
-# Kills a connection that is inside a transaction but idle (e.g. app crash mid-request, network drop). Without this,
-# those connections hold locks indefinitely until the pool recycles them via max_lifetime. Critical for preventing
-# lock pile-ups.
-DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT = env.int(
-    "DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT", 30_000
-)
 
 DATABASES = {
     "default": env.db("DATABASE_URL"),
@@ -112,11 +102,7 @@ DATABASES["default"]["ATOMIC_REQUESTS"] = False
 DATABASES["default"]["ENGINE"] = "django.db.backends.postgresql"
 DATABASES["default"]["CONN_MAX_AGE"] = 0
 DATABASES["default"]["OPTIONS"] = {
-    "options": (
-        f"-c statement_timeout={DB_STATEMENT_TIMEOUT}"
-        f" -c lock_timeout={DB_LOCK_TIMEOUT}"
-        f" -c idle_in_transaction_session_timeout={DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT}"
-    ),
+    "options": f"-c statement_timeout={DB_STATEMENT_TIMEOUT}",
     "pool": {
         # https://www.psycopg.org/psycopg3/docs/api/pool.html#psycopg_pool.ConnectionPool
         "min_size": env.int("DB_MIN_CONNS", default=4),
@@ -683,9 +669,6 @@ ETH_REORG_BLOCKS_BATCH = env.int(
 ETH_REORG_BLOCKS = env.int(
     "ETH_REORG_BLOCKS", default=200 if ETH_L2_NETWORK else 10
 )  # Number of blocks from the current block number needed to consider a block valid/stable
-ETH_REINDEX_MAX_RETRIES = env.int(
-    "ETH_REINDEX_MAX_RETRIES", default=5
-)  # Number of consecutive failures of the same block range during reindex
 ETH_ERC20_LOAD_ADDRESSES_CHUNK_SIZE = env.int(
     "ETH_ERC20_LOAD_ADDRESSES_CHUNK_SIZE", default=500_000
 )  # Load Safe addresses for the ERC20 indexer with a database iterator with the defined `chunk_size`
@@ -727,9 +710,6 @@ TOKENS_ENS_IMAGE_URL = env.str(
 TOKENS_ERC20_GET_BALANCES_BATCH = env.int(
     "TOKENS_ERC20_GET_BALANCES_BATCH", default=2_000
 )  # Number of tokens to get balances from in the same request. From 2_500 some nodes raise HTTP 413
-TOKENS_TRUSTED_CACHE_TTL = env.int(
-    "TOKENS_TRUSTED_CACHE_TTL", default=60 * 60
-)  # Seconds the in-memory set of trusted token addresses is cached for (default 1h)
 
 # ENS
 # ------------------------------------------------------------------------------
@@ -746,15 +726,9 @@ SLACK_API_WEBHOOK = env("SLACK_API_WEBHOOK", default=None)
 # Events
 # ------------------------------------------------------------------------------
 EVENTS_QUEUE_URL = env("EVENTS_QUEUE_URL", default=None)
-EVENTS_QUEUE_EXCHANGE_NAME = env(
-    "EVENTS_QUEUE_EXCHANGE_NAME", default="safe-transaction-service-events"
-)
-EVENTS_QUEUE_TOPIC_EXCHANGE_NAME = env(
-    "EVENTS_QUEUE_TOPIC_EXCHANGE_NAME",
-    default="safe-transaction-service-events-with-topics",
-)
+EVENTS_QUEUE_EXCHANGE_NAME = env("EVENTS_QUEUE_EXCHANGE_NAME", default="amq.fanout")
 EVENTS_QUEUE_POOL_CONNECTIONS_LIMIT = env.int(
-    "EVENTS_QUEUE_POOL_CONNECTIONS_LIMIT", default=20
+    "EVENTS_QUEUE_POOL_CONNECTIONS_LIMIT", default=0
 )
 
 # Events

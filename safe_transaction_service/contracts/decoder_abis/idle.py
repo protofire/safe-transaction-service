@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 idle_token_v3 = [
     {
         "inputs": [

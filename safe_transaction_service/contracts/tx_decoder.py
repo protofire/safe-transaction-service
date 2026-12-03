@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 import itertools
 import operator
 from collections.abc import Iterable, Sequence

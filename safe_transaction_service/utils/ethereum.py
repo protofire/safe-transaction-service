@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from safe_eth.eth import EthereumNetwork, get_auto_ethereum_client
 
 

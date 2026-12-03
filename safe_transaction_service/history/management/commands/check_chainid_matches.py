@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from django.core.management.base import BaseCommand, CommandError
 
 from safe_transaction_service.account_abstraction.utils import get_bundler_client

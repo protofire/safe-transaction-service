@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 import logging
 
 from django.db.models import Model
@@ -11,7 +10,6 @@ from safe_transaction_service.history.services import (
 )
 
 from .models import Token
-from .services import TokenServiceProvider
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +25,6 @@ def clear_cache(sender: type[Model], instance: Token, created: bool, **kwargs) -
     :param kwargs:
     :return:
     """
-
-    TokenServiceProvider().cache_trusted_addresses.clear()
 
     if not created:
         balance_service = BalanceServiceProvider()

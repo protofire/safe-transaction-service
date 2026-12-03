@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from django.conf import settings
 from django.utils import timezone
 

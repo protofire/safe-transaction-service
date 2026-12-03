@@ -1,4 +1,3 @@
-# SPDX-License-Identifier: FSL-1.1-MIT
 from hexbytes import HexBytes
 from web3.datastructures import AttributeDict
 
