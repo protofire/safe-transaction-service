@@ -85,7 +85,8 @@ class TestTraceInputs(TestCase):
 
     def test_rskj_exec(self):
         """
-        A Safe called by the tx is decoded as usual, the calls it makes have unknown input
+        A Safe called by the tx is decoded as usual, the input of the call it makes is
+        decoded from `execTransaction`
         """
         traces = format_traces(mocks_rskj_traces.exec_trace_transaction_result)
         raw_inputs = inputs_by_trace_address(traces)
@@ -97,7 +98,9 @@ class TestTraceInputs(TestCase):
         self.assertEqual(
             self.tx_decoder.decode_transaction(inputs[(0,)])[0], "execTransaction"
         )
-        self.assertEqual(inputs[(0, 0)], HexBytes(b""))
+        _, exec_arguments = self.tx_decoder.decode_transaction(raw_inputs[()])
+        self.assertEqual(inputs[(0, 0)], HexBytes(exec_arguments["data"]))
+        self.assertNotEqual(inputs[(0, 0)], raw_inputs[(0, 0)])
 
     def test_rskj_incoming_ether_from_contract(self):
         """
@@ -149,6 +152,114 @@ class TestTraceInputs(TestCase):
         self.assertEqual(inputs[(0,)], traces[0]["action"]["input"])
         self.assertEqual(inputs[(0, 0)], HexBytes(b""))
         self.assertEqual(inputs[(0, 0, 0)], HexBytes(b""))
+
+    def test_rskj_self_call(self):
+        """
+        Safe configuration changes are an `execTransaction` to the Safe itself: the input
+        of the self call is decoded from the `execTransaction` input
+        """
+        traces = format_traces(mocks_rskj_traces.self_call_trace_transaction_result)
+        safe_address = mocks_rskj_traces.self_call_safe_address
+        raw_inputs = inputs_by_trace_address(traces)
+        self.assertEqual(raw_inputs[(0, 0, 0)], raw_inputs[()])  # The node bug
+
+        fixed_traces = fix_internal_call_inputs(traces, {safe_address})
+        inputs = inputs_by_trace_address(fixed_traces)
+        _, exec_arguments = self.tx_decoder.decode_transaction(raw_inputs[()])
+        self.assertEqual(exec_arguments["to"], safe_address)
+        self.assertEqual(inputs[(0, 0)], HexBytes(exec_arguments["data"]))
+        self.assertEqual(inputs[(0, 0, 0)], HexBytes(exec_arguments["data"]))
+        function_name, arguments = self.tx_decoder.decode_transaction(inputs[(0, 0, 0)])
+        self.assertEqual(function_name, "changeMasterCopy")
+        self.assertEqual(
+            arguments["_masterCopy"], "0xd9Db270c1B5E3Bd161E8c8503c55cEABeE709552"
+        )
+
+    def test_multi_send_and_nested_safe(self):
+        """
+        Safe A delegatecalls MultiSend, which calls a token and executes Safe B
+        """
+        safe_a = fast_to_checksum_address("0x" + "aa" * 20)
+        safe_b = fast_to_checksum_address("0x" + "bb" * 20)
+        singleton = fast_to_checksum_address("0x" + "5a" * 20)
+        multi_send = fast_to_checksum_address("0x" + "45" * 20)
+        token = fast_to_checksum_address("0x" + "70" * 20)
+        precompile = fast_to_checksum_address("0x" + "00" * 19 + "01")
+        exec_types = [
+            "address",
+            "uint256",
+            "bytes",
+            "uint8",
+            "uint256",
+            "uint256",
+            "uint256",
+            "address",
+            "address",
+            "bytes",
+        ]
+        null = "0x" + "00" * 20
+
+        def exec_transaction(to: str, value: int, data: bytes, operation: int):
+            return bytes.fromhex("6a761202") + encode_abi(
+                exec_types,
+                [to, value, data, operation, 0, 0, 0, null, null, b"\x01" * 65],
+            )
+
+        token_data = bytes.fromhex("a9059cbb") + b"\x02" * 64
+        safe_b_exec = exec_transaction(token, 0, token_data, 0)
+        multi_send_txs = b"".join(
+            operation.to_bytes(1, "big")
+            + bytes.fromhex(to[2:])
+            + value.to_bytes(32, "big")
+            + len(data).to_bytes(32, "big")
+            + data
+            for operation, to, value, data in (
+                (0, token, 0, token_data),
+                (0, safe_b, 5, safe_b_exec),
+            )
+        )
+        multi_send_data = bytes.fromhex("8d80ff0a") + encode_abi(
+            ["bytes"], [multi_send_txs]
+        )
+        top_level_input = exec_transaction(multi_send, 0, multi_send_data, 1)
+
+        def trace(trace_address, call_type, _from, to, value=0):
+            return {
+                "action": {
+                    "callType": call_type,
+                    "from": _from,
+                    "to": to,
+                    "value": value,
+                    "input": "0x" + top_level_input.hex(),  # The node bug
+                    "gas": "0x0",
+                },
+                "result": {"gasUsed": "0x0", "output": "0x"},
+                "subtraces": 0,
+                "traceAddress": trace_address,
+                "type": "call",
+            }
+
+        traces = format_traces(
+            [
+                trace([], "call", "0x" + "ee" * 20, safe_a),
+                trace([0], "delegatecall", safe_a, singleton),
+                # Signature check
+                trace([0, 0], "staticcall", safe_a, precompile),
+                trace([0, 1], "delegatecall", safe_a, multi_send),
+                trace([0, 1, 0], "call", safe_a, token),
+                trace([0, 1, 1], "call", safe_a, safe_b, 5),
+                trace([0, 1, 1, 0], "delegatecall", safe_b, singleton, 5),
+                trace([0, 1, 1, 0, 0], "call", safe_b, token),
+            ]
+        )
+        inputs = inputs_by_trace_address(fix_internal_call_inputs(traces))
+        self.assertEqual(inputs[(0,)], HexBytes(top_level_input))
+        self.assertEqual(inputs[(0, 0)], HexBytes(b""))
+        self.assertEqual(inputs[(0, 1)], HexBytes(multi_send_data))
+        self.assertEqual(inputs[(0, 1, 0)], HexBytes(token_data))
+        self.assertEqual(inputs[(0, 1, 1)], HexBytes(safe_b_exec))
+        self.assertEqual(inputs[(0, 1, 1, 0)], HexBytes(safe_b_exec))
+        self.assertEqual(inputs[(0, 1, 1, 0, 0)], HexBytes(token_data))
 
     def test_process_elements_rskj_creation(self):
         """
