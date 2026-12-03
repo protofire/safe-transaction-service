@@ -14,6 +14,7 @@ from safe_eth.eth.utils import fast_to_checksum_address
 from safe_eth.util.util import to_0x_hex_str
 
 from ..indexers import InternalTxIndexer, InternalTxIndexerProvider
+from ..indexers.ethereum_indexer import FindRelevantElementsException
 from ..indexers.internal_tx_indexer import InternalTxIndexerWithTraceBlock
 from ..indexers.tx_processor import SafeTxProcessorProvider
 from ..models import (
@@ -506,6 +507,165 @@ class TestInternalTxIndexer(TestCase):
             list(elements.items()),
             [(HexBytes(tx_hash), None) for tx_hash in ("0x01", "0x02", "0x03", "0x04")],
         )
+
+    @mock.patch.object(TracingManager, "trace_filter", autospec=True, return_value=[])
+    def test_find_using_logs_whitelist(self, trace_filter_mock: MagicMock):
+        """
+        With `find_using_logs`, the txs of the whitelisted Safes are found with
+        `eth_getLogs` on their addresses (in chunks), instead of `trace_filter`. RSKj
+        `trace_filter` only matches the tx sender and receiver, so it misses Safe
+        traces of txs to other contracts
+        """
+
+        def log(block_number: int, transaction_index: int, tx_hash: str):
+            return {
+                "blockNumber": block_number,
+                "transactionIndex": transaction_index,
+                "transactionHash": HexBytes(tx_hash),
+            }
+
+        internal_tx_indexer = self.internal_tx_indexer
+        whitelisted_safes = frozenset(
+            fast_to_checksum_address(os.urandom(20)) for _ in range(3)
+        )
+        internal_tx_indexer.whitelisted_safes = whitelisted_safes
+        internal_tx_indexer.find_using_logs = True
+        internal_tx_indexer.query_chunk_size = 2
+        with mock.patch.object(
+            internal_tx_indexer.ethereum_client.slow_w3.eth,
+            "get_logs",
+            side_effect=[
+                # `0x03` emits several events and involves Safes of both chunks
+                [log(10, 3, "0x03"), log(10, 3, "0x03"), log(12, 0, "0x04")],
+                [log(9, 0, "0x01"), log(10, 1, "0x02"), log(10, 3, "0x03")],
+            ],
+        ) as get_logs_mock:
+            elements = internal_tx_indexer._find_relevant_elements_using_trace_filter(
+                {"0x5aC255889882aCd3da2aA939679E3f3d4cea221e"}, 1, 100
+            )
+
+        trace_filter_mock.assert_not_called()
+        self.assertEqual(get_logs_mock.call_count, 2)
+        queried_addresses = []
+        for call in get_logs_mock.call_args_list:
+            (parameters,) = call.args
+            self.assertEqual(parameters["fromBlock"], 1)
+            self.assertEqual(parameters["toBlock"], 100)
+            self.assertNotIn("topics", parameters)  # Every event of the Safes
+            self.assertLessEqual(len(parameters["address"]), 2)
+            queried_addresses.extend(parameters["address"])
+        self.assertCountEqual(queried_addresses, whitelisted_safes)
+        self.assertEqual(
+            list(elements.items()),
+            [(HexBytes(tx_hash), None) for tx_hash in ("0x01", "0x02", "0x03", "0x04")],
+        )
+
+    def test_find_using_logs_provider_error(self):
+        internal_tx_indexer = self.internal_tx_indexer
+        internal_tx_indexer.whitelisted_safes = frozenset(
+            {fast_to_checksum_address(os.urandom(20))}
+        )
+        internal_tx_indexer.find_using_logs = True
+        for error in (
+            ValueError(
+                {
+                    "code": -32012,
+                    "message": "Cannot query more than 10000 blocks at once",
+                }
+            ),
+            OSError("Connection error"),
+        ):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(
+                    internal_tx_indexer.ethereum_client.slow_w3.eth,
+                    "get_logs",
+                    side_effect=error,
+                ),
+                self.assertRaises(FindRelevantElementsException),
+            ):
+                internal_tx_indexer._find_relevant_elements_using_trace_filter(
+                    set(), 1, 20_000
+                )
+
+    @mock.patch.object(TracingManager, "trace_filter", autospec=True, return_value=[])
+    def test_find_using_logs_ignored(self, trace_filter_mock: MagicMock):
+        """
+        Without a whitelist, or with explicitly provided addresses (reindex), `trace_filter`
+        is used as in stock
+        """
+        internal_tx_indexer = self.internal_tx_indexer
+        internal_tx_indexer.find_using_logs = True
+        whitelisted_safe = fast_to_checksum_address(os.urandom(20))
+        addresses = {fast_to_checksum_address(os.urandom(20))}
+        for whitelisted_safes, ignore_addresses in (
+            (frozenset(), True),
+            (frozenset({whitelisted_safe}), False),
+        ):
+            with (
+                self.subTest(
+                    whitelisted_safes=whitelisted_safes,
+                    ignore_addresses=ignore_addresses,
+                ),
+                mock.patch.object(
+                    internal_tx_indexer.ethereum_client.slow_w3.eth, "get_logs"
+                ) as get_logs_mock,
+                mock.patch.object(
+                    internal_tx_indexer,
+                    "IGNORE_ADDRESSES_ON_LOG_FILTER",
+                    ignore_addresses,
+                ),
+            ):
+                trace_filter_mock.reset_mock()
+                internal_tx_indexer.whitelisted_safes = whitelisted_safes
+                internal_tx_indexer._find_relevant_elements_using_trace_filter(
+                    addresses, 1, 100
+                )
+                get_logs_mock.assert_not_called()
+                trace_filter_mock.assert_called_once_with(
+                    mock.ANY, from_block=1, to_block=100, to_address=list(addresses)
+                )
+
+    def test_find_using_logs_process_mainnet_txs(self):
+        """
+        Txs found with `eth_getLogs` are traced with `trace_transaction`, and only the
+        traces of the whitelisted Safe are stored, like with `trace_filter`
+        """
+        internal_tx_indexer = self.internal_tx_indexer
+        safe_address = mocks_mainnet_traces.module_safe_address
+        tx_hash = HexBytes(mocks_mainnet_traces.module_tx_hash)
+        block_number = mocks_mainnet_traces.module_block_number
+        EthereumTxFactory(tx_hash=tx_hash, status=1)
+        internal_tx_indexer.whitelisted_safes = frozenset({safe_address})
+        internal_tx_indexer.find_using_logs = True
+        with (
+            mock.patch.object(
+                internal_tx_indexer.ethereum_client.slow_w3.eth,
+                "get_logs",
+                return_value=[
+                    {
+                        "blockNumber": block_number,
+                        "transactionIndex": 0,
+                        "transactionHash": tx_hash,
+                    }
+                ],
+            ),
+            mock.patch.object(
+                TracingManager,
+                "trace_transactions",
+                autospec=True,
+                return_value=[mocks_mainnet_traces.module_trace_transaction_result],
+            ) as trace_transactions_mock,
+        ):
+            elements = internal_tx_indexer.find_relevant_elements(
+                {safe_address}, block_number, block_number, block_number + 100
+            )
+            self.assertEqual(list(elements), [tx_hash])
+            internal_tx_indexer.process_elements(elements)
+
+        trace_transactions_mock.assert_called_once_with(mock.ANY, [tx_hash])
+        internal_tx = InternalTx.objects.get()
+        self.assertIn(safe_address, (internal_tx._from, internal_tx.to))
 
     @mock.patch.object(TracingManager, "trace_filter", autospec=True, return_value=[])
     @mock.patch.object(

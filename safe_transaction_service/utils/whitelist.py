@@ -49,11 +49,15 @@ def validate_whitelist_config(
     whitelist: frozenset[ChecksumAddress],
     l2_network: bool,
     tracing_node_url: str | None,
+    find_using_logs: bool = False,
 ) -> None:
     """
     :raises ValueError: if the whitelist is enabled on a non L2 (tracing) network
-        without a tracing node
+        without a tracing node, or `ETH_INTERNAL_TXS_FIND_USING_LOGS` is enabled
+        without a whitelist
     """
+    if find_using_logs and not whitelist:
+        raise ValueError("ETH_INTERNAL_TXS_FIND_USING_LOGS requires WHITELISTED_SAFES")
     if whitelist and not l2_network and not tracing_node_url:
         raise ValueError(
             "WHITELISTED_SAFES with ETH_L2_NETWORK=False (L1 trace indexing) requires "

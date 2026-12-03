@@ -101,6 +101,21 @@ class TestValidateWhitelistConfig(TestCase):
             frozenset({CHECKSUM_ADDRESS}), l2_network=True, tracing_node_url=None
         )
 
+    def test_find_using_logs_requires_whitelist(self):
+        with self.assertRaisesRegex(ValueError, "ETH_INTERNAL_TXS_FIND_USING_LOGS"):
+            validate_whitelist_config(
+                frozenset(),
+                l2_network=False,
+                tracing_node_url="http://tracing-node",
+                find_using_logs=True,
+            )
+        validate_whitelist_config(
+            frozenset({CHECKSUM_ADDRESS}),
+            l2_network=False,
+            tracing_node_url="http://tracing-node",
+            find_using_logs=True,
+        )
+
     def test_empty_whitelist_always_valid(self):
         for l2_network in (True, False):
             with self.subTest(l2_network=l2_network):

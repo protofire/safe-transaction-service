@@ -116,9 +116,11 @@ def build_backfill_internal_tx_indexer(
 ) -> BackfillInternalTxIndexer:
     """
     :param address: Safe to backfill. Used as the whitelist, so `trace_filter` searches
-        the traces `from` the Safe (like live whitelist indexing) and only its traces
-        are stored
-    :param max_block_process_limit: Maximum number of blocks per `trace_filter`
+        the traces `from` the Safe (or `eth_getLogs` its logs, with
+        `ETH_INTERNAL_TXS_FIND_USING_LOGS`), like live whitelist indexing, and only its
+        traces are stored
+    :param max_block_process_limit: Maximum number of blocks per `trace_filter` or
+        `eth_getLogs`
     :return: L1 (tracing) indexer for the backfill
     """
     internal_tx_indexer = BackfillInternalTxIndexer(

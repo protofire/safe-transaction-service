@@ -80,6 +80,10 @@ class InternalTxIndexer(EthereumIndexer):
         self.whitelisted_safes: frozenset[ChecksumAddress] = frozenset(
             kwargs["whitelisted_safes"]
         )
+        # With a whitelist, find the txs of the whitelisted Safes with `eth_getLogs`
+        # instead of `trace_filter`
+        kwargs.setdefault("find_using_logs", settings.ETH_INTERNAL_TXS_FIND_USING_LOGS)
+        self.find_using_logs: bool = kwargs["find_using_logs"]
         super().__init__(*args, **kwargs)
 
         self.trace_txs_batch_size: int = settings.ETH_INTERNAL_TRACE_TXS_BATCH_SIZE
@@ -211,6 +215,15 @@ class InternalTxIndexer(EthereumIndexer):
             to_block_number,
         )
 
+        if (
+            self.whitelisted_safes
+            and self.IGNORE_ADDRESSES_ON_LOG_FILTER
+            and self.find_using_logs
+        ):
+            return self._find_relevant_elements_using_logs(
+                from_block_number, to_block_number
+            )
+
         if self.whitelisted_safes and self.IGNORE_ADDRESSES_ON_LOG_FILTER:
             # Every Safe action, including receiving ether (proxy fallback), is a
             # delegatecall `from` the Safe to its singleton
@@ -282,6 +295,88 @@ class InternalTxIndexer(EthereumIndexer):
             addresses,
         )
 
+        return traces
+
+    def _find_relevant_elements_using_logs(
+        self,
+        from_block_number: int,
+        to_block_number: int,
+    ) -> OrderedDict[bytes, None]:
+        """
+        Search for the txs where a whitelisted Safe emitted an event, for nodes whose
+        `trace_filter` doesn't match internal calls. For example RSKj only matches the
+        sender and receiver of the transaction, and executes every block in the range.
+
+        From Safe v1.1.0, every execution, module execution, configuration change and
+        (from v1.3.0) received ether emits an event. Not found: ether received by a Safe
+        < v1.3.0 and executions of a Safe < v1.1.0, which emit no event (only indexed in
+        the last `number_trace_blocks`, using `trace_block`). The creation tx is seeded by
+        `backfill_whitelisted_safe`
+
+        :param from_block_number: Starting block number
+        :param to_block_number: Ending block number
+        :return: Tx hashes of txs with events emitted by the whitelisted Safes. Traces
+            will be fetched later with `trace_transaction`
+        """
+        logger.debug(
+            "Using eth_getLogs from-block=%d to-block=%d",
+            from_block_number,
+            to_block_number,
+        )
+        if self.query_chunk_size:
+            addresses_chunks = chunks(
+                list(self.whitelisted_safes), self.query_chunk_size
+            )
+        else:
+            addresses_chunks = [list(self.whitelisted_safes)]
+
+        try:
+            with self.auto_adjust_block_limit(from_block_number, to_block_number):
+                log_receipts = [
+                    log_receipt
+                    for addresses_chunk in addresses_chunks
+                    for log_receipt in self.ethereum_client.slow_w3.eth.get_logs(
+                        {
+                            "fromBlock": from_block_number,
+                            "toBlock": to_block_number,
+                            "address": list(addresses_chunk),
+                        }
+                    )
+                ]
+        except (OSError, ValueError) as e:
+            # For example, RSKj returns:
+            #   {'code': -32012, 'message': 'Cannot query more than 10000 blocks at once'}
+            logger.warning(
+                "%s: Error retrieving logs from-block=%d to-block=%d : %s",
+                self.__class__.__name__,
+                from_block_number,
+                to_block_number,
+                e,
+            )
+            raise FindRelevantElementsException(
+                f"Request error retrieving logs "
+                f"from-block={from_block_number} to-block={to_block_number}"
+            ) from e
+
+        # Keep the block order, a tx can be in several chunks
+        log_receipts.sort(
+            key=lambda log_receipt: (
+                log_receipt["blockNumber"],
+                log_receipt["transactionIndex"],
+            )
+        )
+        traces: OrderedDict[bytes, None] = OrderedDict()
+        for log_receipt in log_receipts:
+            # Leave this empty, traces will be fetched later
+            traces[HexBytes(log_receipt["transactionHash"])] = None
+
+        log_fn = logger.info if traces else logger.debug
+        log_fn(
+            "Found %d relevant txs with logs between block-number=%d and block-number=%d",
+            len(traces),
+            from_block_number,
+            to_block_number,
+        )
         return traces
 
     def _get_internal_txs_to_decode(
