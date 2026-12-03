@@ -125,10 +125,10 @@ class TestTraceInputs(TestCase):
         self.assertEqual(call_to_safe["action"]["to"], safe_address)
         self.assertEqual(call_to_safe["action"]["value"], 10**16)
 
-    def test_nested_safe(self):
+    def test_unexpected_call_to_safe(self):
         """
-        Safe A executes a tx calling Safe B: with RSKj Safe B delegatecall would be
-        decoded with Safe A `execTransaction` calldata
+        A Safe called by a Safe, but not as the call of its `execTransaction`: with RSKj
+        its delegatecall would be decoded with the `execTransaction` calldata of the tx
         """
         traces = format_traces(mocks_rskj_traces.exec_trace_transaction_result)
         safe_a = traces[0]["action"]["to"]
@@ -260,6 +260,81 @@ class TestTraceInputs(TestCase):
         self.assertEqual(inputs[(0, 1, 1)], HexBytes(safe_b_exec))
         self.assertEqual(inputs[(0, 1, 1, 0)], HexBytes(safe_b_exec))
         self.assertEqual(inputs[(0, 1, 1, 0, 0)], HexBytes(token_data))
+
+    def test_exec_transaction_guard_and_unordered_traces(self):
+        """
+        The guard `checkTransaction` runs before the call of `execTransaction`: when the
+        tx calls the guard itself, the input goes to the last matching call. Traces are
+        fixed in execution order, whatever order they are provided in
+        """
+        traces = format_traces(mocks_rskj_traces.exec_trace_transaction_result)
+        _, exec_arguments = self.tx_decoder.decode_transaction(
+            traces[0]["action"]["input"]
+        )
+        target = traces[2]["action"]["to"]
+        # Guard call to the same target before the real call
+        guard_call = {**traces[2], "traceAddress": [0, 0]}
+        real_call = {**traces[2], "traceAddress": [0, 1]}
+        traces = [real_call, traces[1], guard_call, traces[0]]
+
+        fixed_traces = fix_internal_call_inputs(traces)
+        self.assertEqual(
+            [trace["traceAddress"] for trace in fixed_traces],
+            [[0, 1], [0], [0, 0], []],
+        )
+        inputs = inputs_by_trace_address(fixed_traces)
+        self.assertEqual(real_call["action"]["to"], target)
+        self.assertEqual(inputs[(0, 1)], HexBytes(exec_arguments["data"]))
+        self.assertEqual(inputs[(0, 0)], HexBytes(b""))
+
+    def test_multi_send_repeated_calls(self):
+        """
+        `multiSend` transactions with the same target are matched in order
+        """
+        safe = fast_to_checksum_address("0x" + "aa" * 20)
+        multi_send = fast_to_checksum_address("0x" + "45" * 20)
+        token = fast_to_checksum_address("0x" + "70" * 20)
+        datas = [bytes.fromhex("a9059cbb") + bytes([i]) * 64 for i in (1, 2)]
+        multi_send_data = bytes.fromhex("8d80ff0a") + encode_abi(
+            ["bytes"],
+            [
+                b"".join(
+                    b"\x00"
+                    + bytes.fromhex(token[2:])
+                    + (0).to_bytes(32, "big")
+                    + len(data).to_bytes(32, "big")
+                    + data
+                    for data in datas
+                )
+            ],
+        )
+
+        def trace(trace_address, call_type, to):
+            return {
+                "action": {
+                    "callType": call_type,
+                    "from": safe,
+                    "to": to,
+                    "value": 0,
+                    "input": "0x" + multi_send_data.hex(),
+                    "gas": "0x0",
+                },
+                "result": {"gasUsed": "0x0", "output": "0x"},
+                "subtraces": 0,
+                "traceAddress": trace_address,
+                "type": "call",
+            }
+
+        traces = format_traces(
+            [
+                trace([], "delegatecall", multi_send),
+                trace([0], "call", token),
+                trace([1], "call", token),
+            ]
+        )
+        inputs = inputs_by_trace_address(fix_internal_call_inputs(traces))
+        self.assertEqual(inputs[(0,)], HexBytes(datas[0]))
+        self.assertEqual(inputs[(1,)], HexBytes(datas[1]))
 
     def test_process_elements_rskj_creation(self):
         """

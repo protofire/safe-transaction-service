@@ -115,25 +115,45 @@ def get_expected_calls(data: bytes) -> list[ExpectedCall]:
     return expected_calls
 
 
-def pop_expected_call(
-    expected_calls: list[ExpectedCall], action: dict
-) -> ExpectedCall | None:
+def assign_expected_calls(
+    data: bytes, children: Sequence[FilterTrace]
+) -> dict[tuple[int, ...], bytes]:
     """
-    :return: First expected call matching the trace `action`, removed from
-        `expected_calls`. Calls not expected (signature checks, guards, refunds) don't
-        match
+    :param data: Known input of a `delegatecall` from a Safe
+    :param children: Direct child traces of that `delegatecall`, in execution order
+    :return: Input of the children that are the calls made with `data`, by trace
+        address. Children not expected (signature checks, guards, refunds) don't match.
+        The call of an `execTransaction` is the last match, as the guard
+        `checkTransaction` runs before it. The transactions of a `multiSend` are
+        matched in order
     """
-    for i, expected_call in enumerate(expected_calls):
-        if (
+    expected_calls = get_expected_calls(data)
+    if not expected_calls:
+        return {}
+
+    def matches(expected_call: ExpectedCall, action: dict) -> bool:
+        return (
             action.get("callType") == expected_call.call_type
             and (action.get("to") or "").lower() == expected_call.to
             and (
                 expected_call.value is None
                 or (action.get("value") or 0) == expected_call.value
             )
-        ):
-            return expected_calls.pop(i)
-    return None
+        )
+
+    assigned: dict[tuple[int, ...], bytes] = {}
+    if bytes(data[:4]) == EXEC_TRANSACTION_SELECTOR:
+        (expected_call,) = expected_calls
+        for child in reversed(children):
+            if matches(expected_call, child.get("action") or {}):
+                assigned[tuple(child["traceAddress"])] = expected_call.data
+                break
+        return assigned
+
+    for child in children:
+        if expected_calls and matches(expected_calls[0], child.get("action") or {}):
+            assigned[tuple(child["traceAddress"])] = expected_calls.pop(0).data
+    return assigned
 
 
 def fix_internal_call_inputs(
@@ -155,13 +175,22 @@ def fix_internal_call_inputs(
       Safe self calls (owners, threshold, modules, upgrades), MultiSend and Safes
       executed by a Safe are decoded too.
 
-    :param traces: Traces of a single transaction, parents before children
+    :param traces: Traces of a single transaction
     :param safe_addresses: Safes whose emptied `delegatecall` inputs are logged
-    :return: Copy of the traces with the unknown internal call inputs emptied
+    :return: Copy of the traces, in the same order, with the unknown internal call
+        inputs emptied
     """
     traces_by_address = {
         tuple(trace.get("traceAddress") or []): trace for trace in traces
     }
+    # Execution order: parents before children, siblings in order
+    sorted_addresses = sorted(traces_by_address)
+    children_by_parent: dict[tuple[int, ...], list[FilterTrace]] = {}
+    for trace_address in sorted_addresses:
+        if trace_address:
+            children_by_parent.setdefault(trace_address[:-1], []).append(
+                traces_by_address[trace_address]
+            )
     top_level = traces_by_address.get(())
     top_level_action = (top_level or {}).get("action") or {}
     initializer = get_proxy_factory_initializer(top_level_action.get("input"))
@@ -172,15 +201,15 @@ def fix_internal_call_inputs(
     } - {None}
 
     known_inputs: dict[tuple[int, ...], HexBytes] = {}
-    # Calls each trace with a known input is expected to make, by trace address
-    expected_calls: dict[tuple[int, ...], list[ExpectedCall]] = {}
-    fixed_traces: list[FilterTrace] = []
-    for trace in traces:
+    # Inputs of the calls made by an `execTransaction` or `multiSend` with known input
+    expected_inputs: dict[tuple[int, ...], bytes] = {}
+    fixed_by_address: dict[tuple[int, ...], FilterTrace] = {}
+    for trace_address in sorted_addresses:
+        trace = traces_by_address[trace_address]
         action = trace.get("action") or {}
-        trace_address = tuple(trace.get("traceAddress") or [])
         if action.get("input") is None:
             # Not a call (create, suicide, reward)
-            fixed_traces.append(trace)
+            fixed_by_address[trace_address] = trace
             continue
 
         input_: HexBytes | None = None
@@ -191,13 +220,8 @@ def fix_internal_call_inputs(
             parent_action = (traces_by_address.get(parent_address) or {}).get(
                 "action"
             ) or {}
-            expected_call = (
-                pop_expected_call(expected_calls[parent_address], action)
-                if parent_address in expected_calls
-                else None
-            )
-            if expected_call:
-                input_ = HexBytes(expected_call.data)
+            if trace_address in expected_inputs:
+                input_ = HexBytes(expected_inputs[trace_address])
             elif (
                 action.get("callType") == "delegatecall"
                 and parent_address in known_inputs
@@ -217,7 +241,11 @@ def fix_internal_call_inputs(
         if input_ is not None:
             known_inputs[trace_address] = input_
             if action.get("callType") == "delegatecall":
-                expected_calls[trace_address] = get_expected_calls(input_)
+                expected_inputs.update(
+                    assign_expected_calls(
+                        input_, children_by_parent.get(trace_address, [])
+                    )
+                )
         else:
             input_ = HexBytes(b"")
             if (
@@ -233,5 +261,10 @@ def fix_internal_call_inputs(
                     and HexBytes(trace["transactionHash"]).to_0x_hex(),
                     list(trace_address),
                 )
-        fixed_traces.append({**trace, "action": {**action, "input": input_}})
-    return fixed_traces
+        fixed_by_address[trace_address] = {
+            **trace,
+            "action": {**action, "input": input_},
+        }
+    return [
+        fixed_by_address[tuple(trace.get("traceAddress") or [])] for trace in traces
+    ]
