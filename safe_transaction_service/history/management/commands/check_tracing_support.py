@@ -8,6 +8,18 @@ from safe_transaction_service.utils.ethereum import get_chain_id
 from ...whitelist import get_whitelisted_safes
 
 
+def get_client_version(ethereum_client: EthereumClient) -> str:
+    return ethereum_client.w3.client_version
+
+
+def matches_only_top_level_calls(client_version: str) -> bool:
+    """
+    :return: `True` if the node `trace_filter` only matches `fromAddress`/`toAddress`
+        with the sender/receiver of the transaction, not with internal calls (RSKj)
+    """
+    return client_version.lower().startswith("rskj/")
+
+
 class Command(BaseCommand):
     help = """
     Check the tracing node (ETHEREUM_TRACING_NODE_URL) supports the queries used to index
@@ -32,7 +44,25 @@ class Command(BaseCommand):
                 )
 
             block_number = tracing.current_block_number - 1
-            if not settings.ETH_INTERNAL_NO_FILTER:
+            if settings.ETH_INTERNAL_NO_FILTER:
+                pass
+            elif settings.ETH_INTERNAL_TXS_FIND_USING_LOGS:
+                # Same query as `InternalTxIndexer` with a whitelist and logs
+                tracing.slow_w3.eth.get_logs(
+                    {
+                        "fromBlock": block_number,
+                        "toBlock": block_number,
+                        "address": [min(whitelisted_safes)],
+                    }
+                )
+            else:
+                client_version = get_client_version(tracing)
+                if matches_only_top_level_calls(client_version):
+                    raise CommandError(
+                        f"Tracing node {client_version} trace_filter only matches the "
+                        "sender and receiver of the transaction, so it misses the Safe "
+                        "traces. Set ETH_INTERNAL_TXS_FIND_USING_LOGS=True"
+                    )
                 # Same query as `InternalTxIndexer` with a whitelist
                 tracing.tracing.trace_filter(
                     from_block=block_number,

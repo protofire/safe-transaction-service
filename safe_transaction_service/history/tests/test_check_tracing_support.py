@@ -20,6 +20,7 @@ COMMAND_MODULE = (
     ETH_INTERNAL_NO_FILTER=False,
     ETH_INTERNAL_TXS_NUMBER_TRACE_BLOCKS=0,
 )
+@mock.patch(f"{COMMAND_MODULE}.get_client_version", return_value="Geth/v1.16.0")
 @mock.patch(f"{COMMAND_MODULE}.get_chain_id", return_value=1)
 @mock.patch.object(EthereumClient, "get_chain_id", autospec=True, return_value=1)
 @mock.patch.object(
@@ -87,6 +88,7 @@ class TestCheckTracingSupport(TestCase):
         current_block_number_mock: MagicMock,
         tracing_get_chain_id_mock: MagicMock,
         get_chain_id_mock: MagicMock,
+        get_client_version_mock: MagicMock,
     ):
         trace_filter_mock.side_effect = Web3RPCError(
             "the method trace_filter does not exist/is not available"
@@ -108,3 +110,58 @@ class TestCheckTracingSupport(TestCase):
             "Tracing node chainId 1 does not match EthereumRPC chainId 11155111",
         ):
             self.call_command()
+
+    def test_find_using_logs(
+        self,
+        trace_filter_mock: MagicMock,
+        trace_blocks_mock: MagicMock,
+        current_block_number_mock: MagicMock,
+        tracing_get_chain_id_mock: MagicMock,
+        get_chain_id_mock: MagicMock,
+        get_client_version_mock: MagicMock,
+    ):
+        get_client_version_mock.return_value = "RskJ/9.0.1/Linux/Java17/VETIVER-be44914"
+        with override_settings(ETH_INTERNAL_TXS_FIND_USING_LOGS=True):
+            with mock.patch(
+                "web3.eth.Eth.get_logs", autospec=True, return_value=[]
+            ) as get_logs_mock:
+                self.assertIn("supports tracing", self.call_command())
+            get_logs_mock.assert_called_once_with(
+                mock.ANY,
+                {"fromBlock": 100, "toBlock": 100, "address": [SAFE_ADDRESS]},
+            )
+            trace_filter_mock.assert_not_called()
+
+            with (
+                mock.patch(
+                    "web3.eth.Eth.get_logs",
+                    autospec=True,
+                    side_effect=ValueError("eth_getLogs not available"),
+                ),
+                self.assertRaisesMessage(CommandError, "eth_getLogs not available"),
+            ):
+                self.call_command()
+
+    def test_rskj_trace_filter_rejected(
+        self,
+        trace_filter_mock: MagicMock,
+        trace_blocks_mock: MagicMock,
+        current_block_number_mock: MagicMock,
+        tracing_get_chain_id_mock: MagicMock,
+        get_chain_id_mock: MagicMock,
+        get_client_version_mock: MagicMock,
+    ):
+        """
+        RSKj `trace_filter` only matches the tx sender and receiver: searching the
+        traces `from` the Safes finds nothing, without errors
+        """
+        get_client_version_mock.return_value = "RskJ/9.0.1/Linux/Java17/VETIVER-be44914"
+        with self.assertRaisesMessage(
+            CommandError, "Set ETH_INTERNAL_TXS_FIND_USING_LOGS=True"
+        ):
+            self.call_command()
+        trace_filter_mock.assert_not_called()
+
+        # `trace_block` matches internal calls
+        with override_settings(ETH_INTERNAL_NO_FILTER=True):
+            self.assertIn("supports tracing", self.call_command())
