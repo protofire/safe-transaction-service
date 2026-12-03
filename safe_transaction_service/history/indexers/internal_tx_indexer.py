@@ -29,6 +29,7 @@ from ..models import (
 )
 from ..whitelist import get_whitelisted_safes
 from .ethereum_indexer import EthereumIndexer, FindRelevantElementsException
+from .trace_inputs import fix_internal_call_inputs
 
 logger = getLogger(__name__)
 
@@ -85,6 +86,9 @@ class InternalTxIndexer(EthereumIndexer):
         # instead of `trace_filter`
         kwargs.setdefault("find_using_logs", settings.ETH_INTERNAL_TXS_FIND_USING_LOGS)
         self.find_using_logs: bool = kwargs["find_using_logs"]
+        # Only trust the internal call inputs that can be proven (RSKj)
+        kwargs.setdefault("fix_trace_inputs", settings.ETH_INTERNAL_TRACES_FIX_INPUTS)
+        self.fix_trace_inputs: bool = kwargs["fix_trace_inputs"]
         super().__init__(*args, **kwargs)
 
         self.trace_txs_batch_size: int = settings.ETH_INTERNAL_TRACE_TXS_BATCH_SIZE
@@ -502,7 +506,7 @@ class InternalTxIndexer(EthereumIndexer):
         filtered_traces_by_tx_hash: dict[bytes, list[FilterTrace]] = {}
         for tx_hash in list(tx_hash_with_traces.keys()):
             traces = self.ethereum_client.tracing.filter_out_errored_traces(
-                tx_hash_with_traces[tx_hash]
+                self.get_fixed_traces(tx_hash_with_traces[tx_hash])
             )
             # Keep only traces that could generate relevant InternalTxs
             relevant_traces = [
@@ -565,6 +569,16 @@ class InternalTxIndexer(EthereumIndexer):
             )
             self._mark_processed(tx_hash, block_hash)
         return tx_hashes
+
+    def get_fixed_traces(self, traces: Sequence[FilterTrace]) -> list[FilterTrace]:
+        """
+        :param traces: Traces of a single transaction
+        :return: With `fix_trace_inputs`, the traces with the unknown internal call
+            inputs emptied (see `fix_internal_call_inputs`). Otherwise, the same traces
+        """
+        if not self.fix_trace_inputs:
+            return list(traces)
+        return fix_internal_call_inputs(traces, self.whitelisted_safes)
 
     def _is_whitelisted_trace(self, trace: FilterTrace) -> bool:
         """

@@ -12,10 +12,15 @@ def get_client_version(ethereum_client: EthereumClient) -> str:
     return ethereum_client.w3.client_version
 
 
-def matches_only_top_level_calls(client_version: str) -> bool:
+def is_rskj(client_version: str) -> bool:
     """
-    :return: `True` if the node `trace_filter` only matches `fromAddress`/`toAddress`
-        with the sender/receiver of the transaction, not with internal calls (RSKj)
+    RSKj tracing quirks:
+
+    - `trace_filter` only matches `fromAddress`/`toAddress` with the sender/receiver of
+      the transaction, not with internal calls.
+    - Every internal call has the transaction input as `input`.
+
+    :return: `True` for RSKj nodes
     """
     return client_version.lower().startswith("rskj/")
 
@@ -44,6 +49,12 @@ class Command(BaseCommand):
                 )
 
             block_number = tracing.current_block_number - 1
+            client_version = get_client_version(tracing)
+            if is_rskj(client_version) and not settings.ETH_INTERNAL_TRACES_FIX_INPUTS:
+                raise CommandError(
+                    f"Tracing node {client_version} returns the transaction input as the "
+                    "input of every internal call. Set ETH_INTERNAL_TRACES_FIX_INPUTS=True"
+                )
             if settings.ETH_INTERNAL_NO_FILTER:
                 pass
             elif settings.ETH_INTERNAL_TXS_FIND_USING_LOGS:
@@ -60,8 +71,7 @@ class Command(BaseCommand):
                 if tx_hash:
                     tracing.tracing.trace_transactions([tx_hash])
             else:
-                client_version = get_client_version(tracing)
-                if matches_only_top_level_calls(client_version):
+                if is_rskj(client_version):
                     raise CommandError(
                         f"Tracing node {client_version} trace_filter only matches the "
                         "sender and receiver of the transaction, so it misses the Safe "

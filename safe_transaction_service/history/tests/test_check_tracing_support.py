@@ -128,7 +128,10 @@ class TestCheckTracingSupport(TestCase):
             99: {"transactions": [HexBytes("0x" + "01" * 32), tx_hash]},
         }
         with (
-            override_settings(ETH_INTERNAL_TXS_FIND_USING_LOGS=True),
+            override_settings(
+                ETH_INTERNAL_TXS_FIND_USING_LOGS=True,
+                ETH_INTERNAL_TRACES_FIX_INPUTS=True,
+            ),
             mock.patch(
                 "web3.eth.Eth.get_block",
                 autospec=True,
@@ -184,12 +187,43 @@ class TestCheckTracingSupport(TestCase):
         traces `from` the Safes finds nothing, without errors
         """
         get_client_version_mock.return_value = "RskJ/9.0.1/Linux/Java17/VETIVER-be44914"
-        with self.assertRaisesMessage(
-            CommandError, "Set ETH_INTERNAL_TXS_FIND_USING_LOGS=True"
+        with (
+            override_settings(ETH_INTERNAL_TRACES_FIX_INPUTS=True),
+            self.assertRaisesMessage(
+                CommandError, "Set ETH_INTERNAL_TXS_FIND_USING_LOGS=True"
+            ),
         ):
             self.call_command()
         trace_filter_mock.assert_not_called()
 
         # `trace_block` matches internal calls
-        with override_settings(ETH_INTERNAL_NO_FILTER=True):
+        with override_settings(
+            ETH_INTERNAL_NO_FILTER=True, ETH_INTERNAL_TRACES_FIX_INPUTS=True
+        ):
             self.assertIn("supports tracing", self.call_command())
+
+    def test_rskj_requires_fix_inputs(
+        self,
+        trace_filter_mock: MagicMock,
+        trace_blocks_mock: MagicMock,
+        current_block_number_mock: MagicMock,
+        tracing_get_chain_id_mock: MagicMock,
+        get_chain_id_mock: MagicMock,
+        get_client_version_mock: MagicMock,
+    ):
+        """
+        RSKj returns the tx input as the input of every internal call
+        """
+        get_client_version_mock.return_value = "RskJ/9.0.1/Linux/Java17/VETIVER-be44914"
+        for settings in (
+            {"ETH_INTERNAL_TXS_FIND_USING_LOGS": True},
+            {"ETH_INTERNAL_NO_FILTER": True},
+        ):
+            with (
+                self.subTest(**settings),
+                override_settings(**settings),
+                self.assertRaisesMessage(
+                    CommandError, "Set ETH_INTERNAL_TRACES_FIX_INPUTS=True"
+                ),
+            ):
+                self.call_command()

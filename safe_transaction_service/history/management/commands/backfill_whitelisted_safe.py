@@ -231,6 +231,7 @@ class Command(BaseCommand):
             created without initializer is set up later)
         """
         tracing = internal_tx_indexer.ethereum_client.tracing
+        traces = internal_tx_indexer.get_fixed_traces(traces)
         for trace in tracing.filter_out_errored_traces(traces):
             action = trace.get("action", {})
             if (trace.get("result") or {}).get("address") == address:
