@@ -24,6 +24,7 @@ from safe_transaction_service.history.models import (
     TokenTransfer,
     TransactionServiceEventType,
 )
+from safe_transaction_service.history.private_queue import make_events_content_free
 from safe_transaction_service.safe_messages.models import (
     SafeMessage,
     SafeMessageConfirmation,
@@ -73,9 +74,12 @@ def build_event_payload(
             #  'type': None,  It will be assigned later
             "safeTxHash": to_0x_hex_str(HexBytes(instance.safe_tx_hash)),
             "to": instance.to,
-            "data": to_0x_hex_str(HexBytes(instance.data)) if instance.data else None,
         }
         if instance.executed:
+            # Pending txs must not leak calldata, only executed ones (already public) carry it
+            payload["data"] = (
+                to_0x_hex_str(HexBytes(instance.data)) if instance.data else None
+            )
             payload["type"] = (
                 TransactionServiceEventType.EXECUTED_MULTISIG_TRANSACTION.name
             )
@@ -156,7 +160,7 @@ def build_event_payload(
     for payload in payloads:
         payload["chainId"] = str(get_chain_id())
 
-    return payloads
+    return make_events_content_free(payloads)
 
 
 def is_relevant_event(

@@ -1,17 +1,25 @@
+from django.db.models import Q
+
 import django_filters
 from drf_spectacular.utils import OpenApiResponse, extend_schema
+from eth_typing import ChecksumAddress
 from rest_framework import status
 from rest_framework.filters import OrderingFilter
 from rest_framework.generics import ListAPIView, ListCreateAPIView, RetrieveAPIView
 from rest_framework.response import Response
 from safe_eth.eth.utils import fast_is_checksum_address
 
+from safe_transaction_service.history.read_permit import (
+    PrivateQueueDetailMixin,
+    PrivateQueueQuerysetMixin,
+)
+
 from . import filters, pagination, serializers
 from .models import SafeOperation, SafeOperationConfirmation, UserOperation
 
 
 @extend_schema(tags=["4337"])
-class SafeOperationView(RetrieveAPIView):
+class SafeOperationView(PrivateQueueDetailMixin, RetrieveAPIView):
     """
     Returns a SafeOperation given its Safe operation hash
     """
@@ -23,8 +31,12 @@ class SafeOperationView(RetrieveAPIView):
     )
     serializer_class = serializers.SafeOperationWithUserOperationResponseSerializer
 
+    def get_private_queue_pending_safe(self, instance: SafeOperation):
+        user_operation = instance.user_operation
+        return None if user_operation.ethereum_tx_id else user_operation.sender
 
-class SafeOperationsView(ListCreateAPIView):
+
+class SafeOperationsView(PrivateQueueQuerysetMixin, ListCreateAPIView):
     filter_backends = [
         django_filters.rest_framework.DjangoFilterBackend,
         OrderingFilter,
@@ -33,6 +45,7 @@ class SafeOperationsView(ListCreateAPIView):
     ordering = ["-user_operation__nonce", "-created"]
     ordering_fields = ["user_operation__nonce", "created"]
     pagination_class = pagination.DefaultPagination
+    private_queue_pending_q = Q(user_operation__ethereum_tx=None)
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
@@ -97,8 +110,19 @@ class SafeOperationsView(ListCreateAPIView):
         return Response(status=status.HTTP_201_CREATED)
 
 
-class SafeOperationConfirmationsView(ListCreateAPIView):
+class SafeOperationConfirmationsView(PrivateQueueQuerysetMixin, ListCreateAPIView):
     pagination_class = pagination.DefaultPagination
+    private_queue_pending_q = None
+
+    def get_private_queue_safe(self) -> ChecksumAddress | None:
+        return (
+            UserOperation.objects.filter(
+                safe_operation__hash=self.kwargs["safe_operation_hash"],
+                ethereum_tx=None,
+            )
+            .values_list("sender", flat=True)
+            .first()
+        )
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
@@ -149,7 +173,7 @@ class SafeOperationConfirmationsView(ListCreateAPIView):
 
 
 @extend_schema(tags=["4337"])
-class UserOperationView(RetrieveAPIView):
+class UserOperationView(PrivateQueueDetailMixin, RetrieveAPIView):
     """
     Returns a UserOperation given its user operation hash
     """
@@ -163,8 +187,11 @@ class UserOperationView(RetrieveAPIView):
     )
     serializer_class = serializers.UserOperationWithSafeOperationResponseSerializer
 
+    def get_private_queue_pending_safe(self, instance: UserOperation):
+        return None if instance.ethereum_tx_id else instance.sender
 
-class UserOperationsView(ListAPIView):
+
+class UserOperationsView(PrivateQueueQuerysetMixin, ListAPIView):
     filter_backends = [
         django_filters.rest_framework.DjangoFilterBackend,
         OrderingFilter,
