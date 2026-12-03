@@ -390,6 +390,15 @@ class EthereumTxManager(BulkCreateSignalMixin, models.Manager):
                     f"Set ETH_ALLOW_EMPTY_TRANSACTION_DATA=true if this is expected for your network."
                 )
 
+        # Some Tempo-based networks (e.g. XO Market) return `gasLimit` instead of
+        # `gas` for 0x76 txs. web3 formatters don't know `gasLimit`, so it
+        # arrives as a hex string
+        gas = tx.get("gas")
+        if gas is None:
+            gas = tx.get("gasLimit", 0)
+        if isinstance(gas, str):
+            gas = int(gas, 16) if gas.startswith("0x") else int(gas)
+
         logs = tx_receipt and [
             clean_receipt_log(log) for log in tx_receipt.get("logs", [])
         ]
@@ -406,7 +415,7 @@ class EthereumTxManager(BulkCreateSignalMixin, models.Manager):
             tx_hash=to_0x_hex_str(HexBytes(tx["hash"])),
             gas_used=tx_receipt["gasUsed"],
             _from=tx["from"],
-            gas=tx["gas"],
+            gas=gas,
             gas_price=gas_price,
             max_fee_per_gas=tx.get("maxFeePerGas"),
             max_priority_fee_per_gas=tx.get("maxPriorityFeePerGas"),

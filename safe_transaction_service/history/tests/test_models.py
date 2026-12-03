@@ -330,6 +330,28 @@ class TestEthereumTx(TestCase):
                     ethereum_tx.transaction_index, tx_receipt["transactionIndex"]
                 )
 
+    def test_from_tx_dict_gas_limit_fallback(self):
+        # XO Market (Tempo-based) 0x76 tx: no `gas`, `input`, `value`, `to`,
+        # and `gasLimit` comes as an unformatted hex string
+        tx_dict = {
+            k: v
+            for k, v in type_2_tx["tx"].items()
+            if k not in ("gas", "input", "data", "value", "to")
+        }
+        tx_dict["gasLimit"] = "0x1033ba"
+        with self.settings(ETH_ALLOW_EMPTY_TRANSACTION_DATA=True):
+            ethereum_tx = EthereumTx.objects.from_tx_dict(
+                tx_dict, type_2_tx["receipt"]
+            )
+        self.assertEqual(ethereum_tx.gas, 0x1033BA)
+        self.assertEqual(ethereum_tx.value, 0)
+        self.assertIsNone(ethereum_tx.data)
+
+        tx_dict = dict(type_2_tx["tx"])
+        tx_dict["gasLimit"] = 1  # `gas` takes precedence
+        ethereum_tx = EthereumTx.objects.from_tx_dict(tx_dict, type_2_tx["receipt"])
+        self.assertEqual(ethereum_tx.gas, type_2_tx["tx"]["gas"])
+
     def test_account_abstraction_txs(self):
         self.assertEqual(len(EthereumTx.objects.account_abstraction_txs()), 0)
 
