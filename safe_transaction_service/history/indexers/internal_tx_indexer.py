@@ -1,5 +1,5 @@
 from collections import OrderedDict
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Collection, Generator, Iterable, Sequence
 from logging import getLogger
 
 from django.conf import settings
@@ -9,6 +9,7 @@ from eth_typing import ChecksumAddress, HexStr
 from hexbytes import HexBytes
 from safe_eth.eth import EthereumClient
 from safe_eth.util.util import to_0x_hex_str
+from web3.exceptions import Web3RPCError
 from web3.types import BlockTrace, FilterTrace
 
 from safe_transaction_service.contracts.tx_decoder import (
@@ -215,14 +216,16 @@ class InternalTxIndexer(EthereumIndexer):
             to_block_number,
         )
 
-        if (
-            self.whitelisted_safes
-            and self.IGNORE_ADDRESSES_ON_LOG_FILTER
-            and self.find_using_logs
-        ):
-            return self._find_relevant_elements_using_logs(
-                from_block_number, to_block_number
-            )
+        if self.whitelisted_safes and self.find_using_logs:
+            if self.IGNORE_ADDRESSES_ON_LOG_FILTER:
+                return self._find_relevant_elements_using_logs(
+                    self.whitelisted_safes, from_block_number, to_block_number
+                )
+            if set(addresses) <= self.whitelisted_safes:
+                # Reindex of explicitly provided whitelisted Safes
+                return self._find_relevant_elements_using_logs(
+                    addresses, from_block_number, to_block_number
+                )
 
         if self.whitelisted_safes and self.IGNORE_ADDRESSES_ON_LOG_FILTER:
             # Every Safe action, including receiving ether (proxy fallback), is a
@@ -299,23 +302,26 @@ class InternalTxIndexer(EthereumIndexer):
 
     def _find_relevant_elements_using_logs(
         self,
+        safe_addresses: Collection[ChecksumAddress],
         from_block_number: int,
         to_block_number: int,
     ) -> OrderedDict[bytes, None]:
         """
-        Search for the txs where a whitelisted Safe emitted an event, for nodes whose
+        Search for the txs where the Safes emitted an event, for nodes whose
         `trace_filter` doesn't match internal calls. For example RSKj only matches the
         sender and receiver of the transaction, and executes every block in the range.
 
         From Safe v1.1.0, every execution, module execution, configuration change and
-        (from v1.3.0) received ether emits an event. Not found: ether received by a Safe
-        < v1.3.0 and executions of a Safe < v1.1.0, which emit no event (only indexed in
-        the last `number_trace_blocks`, using `trace_block`). The creation tx is seeded by
+        (from v1.3.0) ether received without data emits an event. Not found, as they emit
+        no event: ether received by a Safe < v1.3.0, ether received with data (fallback
+        handler call) and executions of a Safe < v1.1.0. They are only indexed in the last
+        `number_trace_blocks`, using `trace_block`. The creation tx is seeded by
         `backfill_whitelisted_safe`
 
+        :param safe_addresses: Whitelisted Safes
         :param from_block_number: Starting block number
         :param to_block_number: Ending block number
-        :return: Tx hashes of txs with events emitted by the whitelisted Safes. Traces
+        :return: Tx hashes of txs with events emitted by the Safes. Traces
             will be fetched later with `trace_transaction`
         """
         logger.debug(
@@ -324,11 +330,9 @@ class InternalTxIndexer(EthereumIndexer):
             to_block_number,
         )
         if self.query_chunk_size:
-            addresses_chunks = chunks(
-                list(self.whitelisted_safes), self.query_chunk_size
-            )
+            addresses_chunks = chunks(list(safe_addresses), self.query_chunk_size)
         else:
-            addresses_chunks = [list(self.whitelisted_safes)]
+            addresses_chunks = [list(safe_addresses)]
 
         try:
             with self.auto_adjust_block_limit(from_block_number, to_block_number):
@@ -343,7 +347,7 @@ class InternalTxIndexer(EthereumIndexer):
                         }
                     )
                 ]
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, Web3RPCError) as e:
             # For example, RSKj returns:
             #   {'code': -32012, 'message': 'Cannot query more than 10000 blocks at once'}
             logger.warning(

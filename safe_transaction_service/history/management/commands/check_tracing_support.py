@@ -47,7 +47,8 @@ class Command(BaseCommand):
             if settings.ETH_INTERNAL_NO_FILTER:
                 pass
             elif settings.ETH_INTERNAL_TXS_FIND_USING_LOGS:
-                # Same query as `InternalTxIndexer` with a whitelist and logs
+                # Same queries as `InternalTxIndexer` with a whitelist and logs. Any
+                # node supports `eth_getLogs`, so check `trace_transaction` too
                 tracing.slow_w3.eth.get_logs(
                     {
                         "fromBlock": block_number,
@@ -55,6 +56,9 @@ class Command(BaseCommand):
                         "address": [min(whitelisted_safes)],
                     }
                 )
+                tx_hash = self._get_recent_tx_hash(tracing, block_number)
+                if tx_hash:
+                    tracing.tracing.trace_transactions([tx_hash])
             else:
                 client_version = get_client_version(tracing)
                 if matches_only_top_level_calls(client_version):
@@ -82,3 +86,16 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(f"Tracing node chainId {chain_id} supports tracing")
         )
+
+    def _get_recent_tx_hash(
+        self, ethereum_client: EthereumClient, block_number: int, max_blocks: int = 100
+    ) -> bytes | None:
+        """
+        :return: Hash of the last tx found from `block_number` backwards, `None` if the
+            last `max_blocks` blocks have no txs
+        """
+        for number in range(block_number, max(block_number - max_blocks, -1), -1):
+            transactions = ethereum_client.w3.eth.get_block(number)["transactions"]
+            if transactions:
+                return transactions[-1]
+        return None

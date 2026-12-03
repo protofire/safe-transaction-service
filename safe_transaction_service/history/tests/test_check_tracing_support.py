@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, PropertyMock
 from django.core.management import CommandError, call_command
 from django.test import TestCase, override_settings
 
+from hexbytes import HexBytes
 from safe_eth.eth.ethereum_client import EthereumClient, TracingManager
 from web3.exceptions import Web3RPCError
 
@@ -121,7 +122,22 @@ class TestCheckTracingSupport(TestCase):
         get_client_version_mock: MagicMock,
     ):
         get_client_version_mock.return_value = "RskJ/9.0.1/Linux/Java17/VETIVER-be44914"
-        with override_settings(ETH_INTERNAL_TXS_FIND_USING_LOGS=True):
+        tx_hash = HexBytes("0x" + "ab" * 32)
+        blocks = {
+            100: {"transactions": []},
+            99: {"transactions": [HexBytes("0x" + "01" * 32), tx_hash]},
+        }
+        with (
+            override_settings(ETH_INTERNAL_TXS_FIND_USING_LOGS=True),
+            mock.patch(
+                "web3.eth.Eth.get_block",
+                autospec=True,
+                side_effect=lambda eth, number: blocks[number],
+            ),
+            mock.patch.object(
+                TracingManager, "trace_transactions", autospec=True, return_value=[[]]
+            ) as trace_transactions_mock,
+        ):
             with mock.patch(
                 "web3.eth.Eth.get_logs", autospec=True, return_value=[]
             ) as get_logs_mock:
@@ -130,7 +146,19 @@ class TestCheckTracingSupport(TestCase):
                 mock.ANY,
                 {"fromBlock": 100, "toBlock": 100, "address": [SAFE_ADDRESS]},
             )
+            # `eth_getLogs` works without tracing: `trace_transaction` is checked too
+            trace_transactions_mock.assert_called_once_with(mock.ANY, [tx_hash])
             trace_filter_mock.assert_not_called()
+
+            trace_transactions_mock.side_effect = ValueError(
+                "the method trace_transaction does not exist/is not available"
+            )
+            with (
+                mock.patch("web3.eth.Eth.get_logs", autospec=True, return_value=[]),
+                self.assertRaisesMessage(CommandError, "trace_transaction does not"),
+            ):
+                self.call_command()
+            trace_transactions_mock.side_effect = None
 
             with (
                 mock.patch(

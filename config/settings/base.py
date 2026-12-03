@@ -583,7 +583,7 @@ ETH_INTERNAL_NO_FILTER = env.bool(
 )  # Don't use `trace_filter`, only `trace_block` and `trace_transaction`
 ETH_INTERNAL_TXS_FIND_USING_LOGS = env.bool(
     "ETH_INTERNAL_TXS_FIND_USING_LOGS", default=False
-)  # Requires WHITELISTED_SAFES. Find the txs of the whitelisted Safes using `eth_getLogs` instead of `trace_filter`, for nodes whose `trace_filter` doesn't match internal calls (RSKj). Requires Safes >= v1.1.0. Ether received by a Safe < v1.3.0 emits no event, so it's only indexed in the last ETH_INTERNAL_TXS_NUMBER_TRACE_BLOCKS (`trace_block`). RSKj caps `eth_getLogs` to 10,000 blocks: set ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX=10000
+)  # Requires WHITELISTED_SAFES. Find the txs of the whitelisted Safes using `eth_getLogs` instead of `trace_filter`, for nodes whose `trace_filter` doesn't match internal calls (RSKj). Requires Safes >= v1.1.0. Ether received by a Safe < v1.3.0, or with data, emits no event, so it's only indexed in the last ETH_INTERNAL_TXS_NUMBER_TRACE_BLOCKS (`trace_block`). RSKj caps `eth_getLogs` to 10,000 blocks: set ETH_INTERNAL_TXS_BLOCK_PROCESS_LIMIT_MAX=10000
 ETH_INTERNAL_TRACE_TXS_BATCH_SIZE = env.int(
     "ETH_INTERNAL_TRACE_TXS_BATCH_SIZE", default=0
 )  # Number of `trace_transaction` calls allowed in the same RPC batch call, as results can be quite big

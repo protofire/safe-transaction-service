@@ -12,6 +12,7 @@ from safe_eth.eth import EthereumClient
 from safe_eth.eth.ethereum_client import TracingManager
 from safe_eth.eth.utils import fast_to_checksum_address
 from safe_eth.util.util import to_0x_hex_str
+from web3.exceptions import Web3RPCError
 
 from ..indexers import InternalTxIndexer, InternalTxIndexerProvider
 from ..indexers.ethereum_indexer import FindRelevantElementsException
@@ -567,12 +568,11 @@ class TestInternalTxIndexer(TestCase):
         )
         internal_tx_indexer.find_using_logs = True
         for error in (
-            ValueError(
-                {
-                    "code": -32012,
-                    "message": "Cannot query more than 10000 blocks at once",
-                }
+            # web3 raises `Web3RPCError` for JSON-RPC errors, it's not a `ValueError`
+            Web3RPCError(
+                "{'code': -32012, 'message': 'Cannot query more than 10000 blocks at once'}"
             ),
+            ValueError("Invalid response"),
             OSError("Connection error"),
         ):
             with (
@@ -591,13 +591,13 @@ class TestInternalTxIndexer(TestCase):
     @mock.patch.object(TracingManager, "trace_filter", autospec=True, return_value=[])
     def test_find_using_logs_ignored(self, trace_filter_mock: MagicMock):
         """
-        Without a whitelist, or with explicitly provided addresses (reindex), `trace_filter`
-        is used as in stock
+        Without a whitelist, or with explicitly provided addresses (reindex) that are not
+        all whitelisted Safes (e.g. master copies), `trace_filter` is used as in stock
         """
         internal_tx_indexer = self.internal_tx_indexer
         internal_tx_indexer.find_using_logs = True
         whitelisted_safe = fast_to_checksum_address(os.urandom(20))
-        addresses = {fast_to_checksum_address(os.urandom(20))}
+        addresses = {fast_to_checksum_address(os.urandom(20)), whitelisted_safe}
         for whitelisted_safes, ignore_addresses in (
             (frozenset(), True),
             (frozenset({whitelisted_safe}), False),
@@ -625,6 +625,29 @@ class TestInternalTxIndexer(TestCase):
                 trace_filter_mock.assert_called_once_with(
                     mock.ANY, from_block=1, to_block=100, to_address=list(addresses)
                 )
+
+    @mock.patch.object(TracingManager, "trace_filter", autospec=True, return_value=[])
+    def test_find_using_logs_reindex_whitelisted_safes(
+        self, trace_filter_mock: MagicMock
+    ):
+        """
+        Explicitly provided whitelisted Safes (reindex) are searched with `eth_getLogs`
+        """
+        internal_tx_indexer = self.internal_tx_indexer
+        internal_tx_indexer.find_using_logs = True
+        internal_tx_indexer.IGNORE_ADDRESSES_ON_LOG_FILTER = False
+        whitelisted_safes = [fast_to_checksum_address(os.urandom(20)) for _ in range(2)]
+        internal_tx_indexer.whitelisted_safes = frozenset(whitelisted_safes)
+        with mock.patch.object(
+            internal_tx_indexer.ethereum_client.slow_w3.eth, "get_logs", return_value=[]
+        ) as get_logs_mock:
+            internal_tx_indexer._find_relevant_elements_using_trace_filter(
+                {whitelisted_safes[0]}, 1, 100
+            )
+        get_logs_mock.assert_called_once_with(
+            {"fromBlock": 1, "toBlock": 100, "address": [whitelisted_safes[0]]}
+        )
+        trace_filter_mock.assert_not_called()
 
     def test_find_using_logs_process_mainnet_txs(self):
         """
