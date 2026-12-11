@@ -4,6 +4,7 @@ from typing import Any
 from django.conf import settings
 from django.db.models import QuerySet
 from django.http import Http404
+from django.utils.cache import patch_cache_control, patch_vary_headers
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_page
 
@@ -37,6 +38,7 @@ from safe_eth.safe.safe_deployments import safe_deployments
 
 from safe_transaction_service import __version__
 from safe_transaction_service.utils.ethereum import get_chain_id
+from safe_transaction_service.utils.serializers import get_safe_owners
 from safe_transaction_service.utils.utils import parse_boolean_query_param
 
 from ..loggers.custom_logger import http_request_log
@@ -59,7 +61,12 @@ from .models import (
     TransferDict,
 )
 from .pagination import DummyPagination
-from .private_queue import StalePrivateQueueTimestamp, set_private_queue_mode
+from .private_queue import (
+    StalePrivateQueueTimestamp,
+    is_fresh_timestamp,
+    recover_private_queue_mode_signer,
+    set_private_queue_mode,
+)
 from .read_permit import (
     PrivateQueueDetailMixin,
     PrivateQueueHeadersMixin,
@@ -1664,6 +1671,22 @@ class PrivateQueueSafeView(GenericAPIView):
         if not (isinstance(request.auth, ReadPrincipal) and request.auth.service):
             raise Http404
 
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        patch_vary_headers(response, ("Authorization",))
+        patch_cache_control(response, private=True, no_store=True)
+        return response
+
+    @staticmethod
+    def invalid_signature_response() -> Response:
+        return Response(
+            status=status.HTTP_403_FORBIDDEN,
+            data={
+                "code": 3,
+                "message": "Signature is not a fresh one of a current owner",
+            },
+        )
+
     @staticmethod
     def invalid_address_response(address: str) -> Response:
         return Response(
@@ -1698,6 +1721,10 @@ class PrivateQueueSafeView(GenericAPIView):
         responses={
             200: serializer_class(),
             400: OpenApiResponse(description="Invalid data"),
+            403: OpenApiResponse(
+                description="Signature is not by updatedBy, updatedBy is not an owner "
+                "or the timestamp is not within 10 minutes of now"
+            ),
             404: OpenApiResponse(description="Service key not provided"),
             409: OpenApiResponse(
                 description="Timestamp is not newer than the stored one"
@@ -1707,13 +1734,21 @@ class PrivateQueueSafeView(GenericAPIView):
     )
     def put(self, request, address, *args, **kwargs):
         """
-        Sets the private queue mode of a Safe. The signature is validated by the caller
+        Sets the private queue mode of a Safe. `signature` must be a fresh EIP-712
+        `PrivateQueueMode` signature of `updatedBy`, a current owner of the Safe
         """
         if not fast_is_checksum_address(address):
             return self.invalid_address_response(address)
         update = serializers.PrivateQueueSafeUpdateSerializer(data=request.data)
         update.is_valid(raise_exception=True)
         data = update.validated_data
+        if not is_fresh_timestamp(data["timestamp"]):
+            return self.invalid_signature_response()
+        signer = recover_private_queue_mode_signer(
+            address, data["mode"], data["timestamp"], data["signature"]
+        )
+        if signer != data["updated_by"] or signer not in get_safe_owners(address):
+            return self.invalid_signature_response()
         try:
             private_queue_safe = set_private_queue_mode(
                 address,

@@ -6,6 +6,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime
 from typing import Any, Literal
 
 from django.conf import settings
@@ -16,6 +17,8 @@ from django.utils import timezone
 
 from eth_typing import ChecksumAddress
 from hexbytes import HexBytes
+from safe_eth.eth.eip712 import eip712_encode_hash
+from safe_eth.safe.safe_signature import SafeSignature, SafeSignatureType
 
 from safe_transaction_service.events.services.queue_service import get_queue_service
 from safe_transaction_service.safe_messages.models import SafeMessage
@@ -26,6 +29,8 @@ from .models import MultisigTransaction, PrivateQueueMode, PrivateQueueSafe
 logger = logging.getLogger(__name__)
 
 PRIVATE_QUEUE_MODE_CACHE_SECONDS = 60
+# Same window as the gateway: a mode switch signature is accepted for 10 minutes
+PRIVATE_QUEUE_MAX_TIMESTAMP_DRIFT_SECONDS = 600
 PRIVATE_QUEUE_UPDATED = "PRIVATE_QUEUE_UPDATED"
 HIDDEN_MODES = (PrivateQueueMode.LINKS.value, PrivateQueueMode.SHARED.value)
 PRIVATE_QUEUE_REPLACED_EVENT_TYPES = frozenset(
@@ -51,18 +56,33 @@ class StalePrivateQueueTimestamp(Exception):
     """The provided timestamp is not newer than the stored one"""
 
 
-def _cache_key(safe: ChecksumAddress) -> str:
-    return f"private_queue_mode:{safe}"
+def _generation_key(safe: ChecksumAddress) -> str:
+    return f"private_queue_mode_generation:{safe}"
+
+
+def _cache_key(safe: ChecksumAddress, generation: int) -> str:
+    return f"private_queue_mode:{safe}:{generation}"
 
 
 def clear_private_queue_mode_cache(safe: ChecksumAddress) -> None:
-    django_cache.delete(_cache_key(safe))
+    """
+    Moves the Safe to a new cache generation. A reader that read the old mode from the
+    database before the switch committed stores it under the old generation, which is
+    not read anymore.
+    """
+    generation_key = _generation_key(safe)
+    try:
+        django_cache.incr(generation_key)
+    except ValueError:
+        django_cache.set(generation_key, 1, None)
 
 
 def get_private_queue_mode(
     safe: ChecksumAddress,
 ) -> Literal["off", "links", "shared"]:
-    cache_key = _cache_key(safe)
+    # The generation must be read before the database
+    generation = django_cache.get(_generation_key(safe), 0)
+    cache_key = _cache_key(safe, generation)
     mode = django_cache.get(cache_key)
     if mode is None:
         mode = (
@@ -136,9 +156,16 @@ def make_events_content_free(payloads: list[dict[str, Any]]) -> list[dict[str, A
     ]
 
 
-def _delete_pending(safe: ChecksumAddress) -> None:
+def _delete_pending(safe: ChecksumAddress, private_since: datetime | None) -> None:
+    """
+    Deletes the pending multisig transactions of the Safe and the messages created while
+    its queue was private. Messages from before stay: they were public already and dapps
+    may still verify them.
+    """
     pending_txs = MultisigTransaction.objects.filter(safe=safe, ethereum_tx=None)
     messages = SafeMessage.objects.filter(safe=safe)
+    if private_since:
+        messages = messages.filter(created__gte=private_since)
     if enforcement() == "enforce":
         with _suppress_per_item_events(safe):
             pending_txs.delete()
@@ -172,8 +199,9 @@ def set_private_queue_mode(
     signature: str | bytes,
 ) -> PrivateQueueSafe:
     """
-    Atomically store the mode of a Safe. Switching to `off` deletes the pending
-    multisig transactions and messages of the Safe when enforcement is `enforce`.
+    Atomically store the mode of a Safe. Switching to `off`, or from `shared` to `links`,
+    deletes the pending multisig transactions of the Safe and the messages created while
+    it was private when enforcement is `enforce`.
 
     :raises StalePrivateQueueTimestamp: if `timestamp` is not greater than the stored one
     """
@@ -187,6 +215,8 @@ def set_private_queue_mode(
                 f"{private_queue_safe.signed_timestamp}"
             )
         was_private = private_queue_safe.mode in HIDDEN_MODES
+        was_shared = private_queue_safe.mode == PrivateQueueMode.SHARED
+        private_since = private_queue_safe.enabled_at
         private_queue_safe.mode = mode
         private_queue_safe.updated_by = updated_by
         private_queue_safe.signature = HexBytes(signature)
@@ -196,9 +226,64 @@ def set_private_queue_mode(
         elif not was_private:
             private_queue_safe.enabled_at = timezone.now()
         private_queue_safe.save()
-        switched_off = mode == PrivateQueueMode.OFF and was_private
-        if switched_off:
-            _delete_pending(safe)
-    if switched_off and enforcement() == "enforce":
+        # In `links` mode nothing is kept on the server, as in `off`
+        drops_queue = (mode == PrivateQueueMode.OFF and was_private) or (
+            mode == PrivateQueueMode.LINKS and was_shared
+        )
+        if drops_queue:
+            _delete_pending(safe, private_since)
+    if drops_queue and enforcement() == "enforce":
         _send_private_queue_updated(safe)
     return private_queue_safe
+
+
+def get_private_queue_mode_hash(
+    safe: ChecksumAddress, mode: str, timestamp: int, chain_id: int
+) -> bytes:
+    """
+    :return: EIP-712 hash of the mode switch the owner signs (the same as in the gateway)
+    """
+    return eip712_encode_hash(
+        {
+            "types": {
+                "EIP712Domain": [
+                    {"name": "name", "type": "string"},
+                    {"name": "version", "type": "string"},
+                    {"name": "chainId", "type": "uint256"},
+                ],
+                "PrivateQueueMode": [
+                    {"name": "safe", "type": "address"},
+                    {"name": "mode", "type": "string"},
+                    {"name": "timestamp", "type": "uint256"},
+                ],
+            },
+            "primaryType": "PrivateQueueMode",
+            "domain": {"name": "Private queue", "version": "1", "chainId": chain_id},
+            "message": {"safe": safe, "mode": mode, "timestamp": timestamp},
+        }
+    )
+
+
+def recover_private_queue_mode_signer(
+    safe: ChecksumAddress, mode: str, timestamp: int, signature: bytes
+) -> ChecksumAddress | None:
+    """
+    :return: the EOA that signed the mode switch, `None` if the signature is not a single
+        EOA signature
+    """
+    safe_signatures = SafeSignature.parse_signature(
+        signature, get_private_queue_mode_hash(safe, mode, timestamp, get_chain_id())
+    )
+    if (
+        len(safe_signatures) != 1
+        or safe_signatures[0].signature_type != SafeSignatureType.EOA
+    ):
+        return None
+    return safe_signatures[0].owner
+
+
+def is_fresh_timestamp(timestamp: int) -> bool:
+    return (
+        abs(int(timezone.now().timestamp()) - timestamp)
+        <= PRIVATE_QUEUE_MAX_TIMESTAMP_DRIFT_SECONDS
+    )

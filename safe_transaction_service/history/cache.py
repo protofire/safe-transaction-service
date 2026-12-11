@@ -17,7 +17,7 @@ from safe_transaction_service.history.models import (
 )
 from safe_transaction_service.utils.redis import get_redis, logger, unlink_keys
 
-from .private_queue import enforcement
+from .private_queue import enforcement, get_private_queue_mode
 from .read_permit import is_entitled
 
 
@@ -119,15 +119,19 @@ def cache_txs_view_for_address(
             query_params = sorted(request.request.GET.dict().items())
             # Calculate cache_name
             address = request.kwargs.get(parameter_key)
-            # Pending rows of a private queue depend on the caller
+            # Pending rows of a private queue depend on the caller and on the mode: a
+            # response built for the old mode during a switch is never served for the new one
             entitled = is_entitled(request.request, address)
+            pq_enforcement = enforcement()
             cache_path = (
                 urlencode(query_params)
                 + "&__entitled="
                 + ("1" if entitled else "0")
                 + "&__pq="
-                + enforcement()
+                + pq_enforcement
             )
+            if address and pq_enforcement != "off":
+                cache_path += "&__pq_mode=" + get_private_queue_mode(address)
             cache_txs_view: CacheSafeTxsView | None = None
             if address:
                 cache_txs_view = CacheSafeTxsView(cache_tag, address)

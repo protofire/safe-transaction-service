@@ -1,79 +1,37 @@
 """
-Read access to pending (not executed) rows of Safes with a private queue: owner
-ReadPermit and service key authentication, entitlement check and hiding of the rows.
+Read access to pending (not executed) rows of Safes with a private queue: service key
+authentication, entitlement check and hiding of the rows.
 """
 
-import base64
 import hashlib
 import hmac
-import json
 import logging
-import time
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Literal
 
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
-from django.core.cache import cache as django_cache
 from django.db.models import Model, Q, QuerySet
 from django.http import Http404
 from django.utils.cache import patch_cache_control, patch_vary_headers
 
 from eth_typing import ChecksumAddress
-from hexbytes import HexBytes
 from rest_framework import status
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
-from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
-from safe_eth.eth.eip712 import eip712_encode_hash
-from safe_eth.eth.utils import fast_is_checksum_address
-from safe_eth.safe.safe_signature import SafeSignature, SafeSignatureType
 
 from safe_transaction_service.utils.ethereum import get_chain_id
-from safe_transaction_service.utils.serializers import get_safe_owners
 
 from .models import PrivateQueueMode
 from .private_queue import HIDDEN_MODES, enforcement, get_private_queue_mode
 
 logger = logging.getLogger(__name__)
 
-READ_PERMIT_FIELDS = {"owner", "safe", "chainId", "expiry", "sig"}
-
 
 @dataclass(frozen=True)
 class ReadPrincipal:
-    owner: ChecksumAddress | None = None
-    safe: ChecksumAddress | None = None
     service: bool = False
-
-
-def get_read_permit_hash(
-    safe: ChecksumAddress, owner: ChecksumAddress, expiry: int, chain_id: int
-) -> bytes:
-    return eip712_encode_hash(
-        {
-            "types": {
-                "EIP712Domain": [
-                    {"name": "name", "type": "string"},
-                    {"name": "version", "type": "string"},
-                    {"name": "chainId", "type": "uint256"},
-                ],
-                "ReadPermit": [
-                    {"name": "safe", "type": "address"},
-                    {"name": "owner", "type": "address"},
-                    {"name": "expiry", "type": "uint256"},
-                ],
-            },
-            "primaryType": "ReadPermit",
-            "domain": {
-                "name": settings.READ_PERMIT_DOMAIN_NAME,
-                "version": "1",
-                "chainId": chain_id,
-            },
-            "message": {"safe": safe, "owner": owner, "expiry": expiry},
-        }
-    )
 
 
 def _is_service_key(token: str) -> bool:
@@ -84,43 +42,11 @@ def _is_service_key(token: str) -> bool:
     )
 
 
-def _parse_read_permit(token: str) -> ReadPrincipal | None:
-    permit = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
-    if not isinstance(permit, dict) or set(permit) != READ_PERMIT_FIELDS:
-        return None
-    owner, safe = permit["owner"], permit["safe"]
-    chain_id, expiry, sig = permit["chainId"], permit["expiry"], permit["sig"]
-    if not (fast_is_checksum_address(owner) and fast_is_checksum_address(safe)):
-        return None
-    if type(chain_id) is not int or type(expiry) is not int or type(sig) is not str:
-        return None
-    if chain_id != get_chain_id():
-        return None
-    ttl = expiry - int(time.time())
-    if ttl <= 0 or ttl > settings.READ_PERMIT_MAX_TTL_SECONDS:
-        return None
-    signature = HexBytes(sig)
-    if len(signature) != 65:
-        return None
-    safe_signatures = SafeSignature.parse_signature(
-        signature, get_read_permit_hash(safe, owner, expiry, chain_id)
-    )
-    # shortcut: EIP-1271 contract owners not supported, add on request
-    if (
-        len(safe_signatures) != 1
-        or safe_signatures[0].signature_type != SafeSignatureType.EOA
-        or safe_signatures[0].owner != owner
-    ):
-        return None
-    return ReadPrincipal(owner=owner, safe=safe)
-
-
-class OwnerPermitAuthentication(BaseAuthentication):
+class ServiceKeyAuthentication(BaseAuthentication):
     """
-    `Authorization: Bearer <credential>` where credential is a service key or a base64url
-    encoded JSON ReadPermit. Fail-soft: a missing or invalid credential leaves the caller
-    anonymous, it never causes 401/403. No Django user is created, the principal is
-    available as `request.auth`.
+    `Authorization: Bearer <service key>`. Fail-soft: a missing or invalid key leaves the
+    caller anonymous, it never causes 401/403. No Django user is created, the principal
+    is available as `request.auth`.
     """
 
     keyword = "Bearer"
@@ -130,35 +56,16 @@ class OwnerPermitAuthentication(BaseAuthentication):
             parts = get_authorization_header(request).split()
             if len(parts) != 2 or parts[0].lower() != self.keyword.lower().encode():
                 return None
-            token = parts[1].decode()
-            if _is_service_key(token):
-                principal = ReadPrincipal(service=True)
-            else:
-                principal = _parse_read_permit(token)
+            if not _is_service_key(parts[1].decode()):
+                return None
         except Exception:  # Untrusted input, any failure means anonymous
             return None
-        return (AnonymousUser(), principal) if principal else None
-
-
-def _get_current_owners(safe: ChecksumAddress) -> list[ChecksumAddress]:
-    cache_key = f"read_permit_owners:{safe}"
-    owners = django_cache.get(cache_key)
-    if owners is None:
-        try:
-            owners = get_safe_owners(safe)
-        except ValidationError:
-            return []  # Fail closed, do not cache the failure
-        django_cache.set(cache_key, owners, settings.READ_PERMIT_OWNERS_CACHE_SECONDS)
-    return owners
+        return AnonymousUser(), ReadPrincipal(service=True)
 
 
 def is_entitled(request, safe: ChecksumAddress | None) -> bool:
     principal = request.auth
-    if not isinstance(principal, ReadPrincipal):
-        return False
-    if principal.service:
-        return True
-    return principal.safe == safe and principal.owner in _get_current_owners(safe)
+    return isinstance(principal, ReadPrincipal) and principal.service
 
 
 def get_weak_etag(results) -> str:
@@ -231,6 +138,18 @@ def refuse_public_write(request, safe: ChecksumAddress) -> Response | None:
         status=status.HTTP_422_UNPROCESSABLE_ENTITY,
         data={"code": 1001, "message": "Public proposals are disabled for this Safe"},
     )
+
+
+def refuse_unentitled_write(request, safe: ChecksumAddress) -> Response | None:
+    """
+    A Safe in `links` mode takes messages, message signatures and 4337 operations only
+    through the gateway (service key), which lets only owners write them
+
+    :return: 422 response if the write must be refused, `None` otherwise
+    """
+    if is_entitled(request, safe):
+        return None
+    return refuse_public_write(request, safe)
 
 
 def hides_pending(request, safe: ChecksumAddress) -> bool:
