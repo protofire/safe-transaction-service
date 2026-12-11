@@ -1,8 +1,10 @@
-import hashlib
 import logging
 from typing import Any
 
 from django.conf import settings
+from django.db.models import QuerySet
+from django.http import Http404
+from django.utils.cache import patch_cache_control, patch_vary_headers
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_page
 
@@ -36,6 +38,7 @@ from safe_eth.safe.safe_deployments import safe_deployments
 
 from safe_transaction_service import __version__
 from safe_transaction_service.utils.ethereum import get_chain_id
+from safe_transaction_service.utils.serializers import get_safe_owners
 from safe_transaction_service.utils.utils import parse_boolean_query_param
 
 from ..loggers.custom_logger import http_request_log
@@ -50,6 +53,7 @@ from .models import (
     ModuleTransaction,
     MultisigConfirmation,
     MultisigTransaction,
+    PrivateQueueSafe,
     SafeContract,
     SafeContractDelegate,
     SafeLastStatus,
@@ -57,6 +61,21 @@ from .models import (
     TransferDict,
 )
 from .pagination import DummyPagination
+from .private_queue import (
+    StalePrivateQueueTimestamp,
+    is_fresh_timestamp,
+    recover_private_queue_mode_signer,
+    set_private_queue_mode,
+)
+from .read_permit import (
+    PrivateQueueDetailMixin,
+    PrivateQueueHeadersMixin,
+    PrivateQueueQuerysetMixin,
+    ReadPrincipal,
+    get_weak_etag,
+    hides_pending,
+    refuse_public_write,
+)
 from .serializers import SafeExportTransactionRequestParams, get_data_decoded_from_data
 from .services import (
     BalanceServiceProvider,
@@ -278,7 +297,7 @@ class SafeDeploymentsView(ListAPIView):
     },
 )
 @extend_schema(deprecated=True)
-class AllTransactionsListView(ListAPIView):
+class AllTransactionsListView(PrivateQueueHeadersMixin, ListAPIView):
     filter_backends = (
         django_filters.rest_framework.DjangoFilterBackend,
         OrderingFilter,
@@ -412,10 +431,7 @@ class AllTransactionsListView(ListAPIView):
             )
 
         response = super().get(request, *args, **kwargs)
-        response.setdefault(
-            "ETag",
-            "W/" + hashlib.md5(str(response.data["results"]).encode()).hexdigest(),
-        )
+        response.setdefault("ETag", get_weak_etag(response.data["results"]))
         return response
 
 
@@ -514,8 +530,17 @@ class SafeModuleTransactionListView(ListAPIView):
         return super().get(request, address)
 
 
-class SafeMultisigConfirmationsView(ListCreateAPIView):
+class SafeMultisigConfirmationsView(PrivateQueueQuerysetMixin, ListCreateAPIView):
     pagination_class = pagination.DefaultPagination
+    private_queue_pending_q = None
+
+    def get_private_queue_safe(self) -> ChecksumAddress | None:
+        return (
+            MultisigTransaction.objects.not_executed()
+            .filter(safe_tx_hash=self.kwargs["safe_tx_hash"])
+            .values_list("safe", flat=True)
+            .first()
+        )
 
     def get_queryset(self):
         return MultisigConfirmation.objects.filter(
@@ -563,8 +588,13 @@ class SafeMultisigConfirmationsView(ListCreateAPIView):
         """
         logger.info(
             "Creating MultisigConfirmation",
-            extra={"http_request": http_request_log(request, log_data=True)},
+            extra={"http_request": http_request_log(request)},
         )
+        safe = self.get_private_queue_safe()
+        # A hidden pending row answers like a missing one, from the serializer
+        if safe and not hides_pending(request, safe):
+            if refusal := refuse_public_write(request, safe):
+                return refusal
         return super().post(request, *args, **kwargs)
 
 
@@ -583,7 +613,7 @@ class SafeMultisigConfirmationsView(ListCreateAPIView):
 @extend_schema(
     deprecated=True,
 )
-class SafeMultisigTransactionDetailView(RetrieveAPIView):
+class SafeMultisigTransactionDetailView(PrivateQueueDetailMixin, RetrieveAPIView):
     """
     Returns a multi-signature transaction given its Safe transaction hash
     """
@@ -639,14 +669,14 @@ class SafeMultisigTransactionDetailView(RetrieveAPIView):
         """
         request.data["safe_tx_hash"] = safe_tx_hash
         serializer = serializers.SafeMultisigTransactionDeleteSerializer(
-            data=request.data
+            data=request.data, context=self.get_serializer_context()
         )
         serializer.is_valid(raise_exception=True)
         MultisigTransaction.objects.filter(safe_tx_hash=safe_tx_hash).delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class SafeMultisigTransactionListView(ListAPIView):
+class SafeMultisigTransactionListView(PrivateQueueQuerysetMixin, ListAPIView):
     filter_backends = (
         django_filters.rest_framework.DjangoFilterBackend,
         OrderingFilter,
@@ -667,15 +697,14 @@ class SafeMultisigTransactionListView(ListAPIView):
             .order_by("-nonce", "-created")
         )
 
-    def get_unique_nonce(self, address: str):
+    def get_unique_nonce(self, queryset: QuerySet[MultisigTransaction]) -> int:
         """
-        :param address:
+        :param queryset: Multisig Transactions of the Safe visible to the caller
         :return: Number of Multisig Transactions with different nonce
         """
         only_trusted = parse_boolean_query_param(
             self.request.query_params.get("trusted", True)
         )
-        queryset = MultisigTransaction.objects.filter(safe=address)
         if only_trusted:
             queryset = queryset.filter(trusted=True)
         return queryset.values("nonce").distinct().count()
@@ -723,7 +752,11 @@ class SafeMultisigTransactionListView(ListAPIView):
             )
 
         response = super().get(request, *args, **kwargs)
-        response.data["count_unique_nonce"] = self.get_unique_nonce(address)
+        response.data["count_unique_nonce"] = self.get_unique_nonce(
+            self.hide_private_queue_pending(
+                MultisigTransaction.objects.filter(safe=address)
+            )
+        )
         return response
 
     @extend_schema(
@@ -757,11 +790,15 @@ class SafeMultisigTransactionListView(ListAPIView):
                 },
             )
 
+        if refusal := refuse_public_write(request, address):
+            return refusal
+
         request.data["safe"] = address
         serializer = self.get_serializer(data=request.data)
         logger.info(
-            "Creating MultisigTransaction",
-            extra={"http_request": http_request_log(request, log_data=True)},
+            "Creating MultisigTransaction safe_tx_hash=%s",
+            request.data.get("contract_transaction_hash"),
+            extra={"http_request": http_request_log(request)},
         )
         if not serializer.is_valid():
             return Response(
@@ -1619,3 +1656,110 @@ class SafeExportView(GenericAPIView):
         serializer = self.get_serializer(transactions, many=True)
 
         return paginator.get_paginated_response(serializer.data)
+
+
+class PrivateQueueSafeView(GenericAPIView):
+    """
+    Per-Safe private queue switch. Only available with a service key, anything else gets a 404
+    """
+
+    serializer_class = serializers.PrivateQueueSafeResponseSerializer
+    pagination_class = None
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if not (isinstance(request.auth, ReadPrincipal) and request.auth.service):
+            raise Http404
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        patch_vary_headers(response, ("Authorization",))
+        patch_cache_control(response, private=True, no_store=True)
+        return response
+
+    @staticmethod
+    def invalid_signature_response() -> Response:
+        return Response(
+            status=status.HTTP_403_FORBIDDEN,
+            data={
+                "code": 3,
+                "message": "Signature is not a fresh one of a current owner",
+            },
+        )
+
+    @staticmethod
+    def invalid_address_response(address: str) -> Response:
+        return Response(
+            status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            data={
+                "code": 1,
+                "message": "Checksum address validation failed",
+                "arguments": [address],
+            },
+        )
+
+    @extend_schema(
+        responses={
+            200: serializer_class(),
+            404: OpenApiResponse(description="Service key not provided"),
+            422: OpenApiResponse(description="Checksum address validation failed"),
+        }
+    )
+    def get(self, request, address, *args, **kwargs):
+        """
+        Returns the private queue mode of a Safe (`off` if it was never set)
+        """
+        if not fast_is_checksum_address(address):
+            return self.invalid_address_response(address)
+        private_queue_safe = PrivateQueueSafe.objects.filter(address=address).first()
+        if private_queue_safe is None:
+            private_queue_safe = PrivateQueueSafe(address=address, modified=None)
+        return Response(self.get_serializer(private_queue_safe).data)
+
+    @extend_schema(
+        request=serializers.PrivateQueueSafeUpdateSerializer,
+        responses={
+            200: serializer_class(),
+            400: OpenApiResponse(description="Invalid data"),
+            403: OpenApiResponse(
+                description="Signature is not by updatedBy, updatedBy is not an owner "
+                "or the timestamp is not within 10 minutes of now"
+            ),
+            404: OpenApiResponse(description="Service key not provided"),
+            409: OpenApiResponse(
+                description="Timestamp is not newer than the stored one"
+            ),
+            422: OpenApiResponse(description="Checksum address validation failed"),
+        },
+    )
+    def put(self, request, address, *args, **kwargs):
+        """
+        Sets the private queue mode of a Safe. `signature` must be a fresh EIP-712
+        `PrivateQueueMode` signature of `updatedBy`, a current owner of the Safe
+        """
+        if not fast_is_checksum_address(address):
+            return self.invalid_address_response(address)
+        update = serializers.PrivateQueueSafeUpdateSerializer(data=request.data)
+        update.is_valid(raise_exception=True)
+        data = update.validated_data
+        if not is_fresh_timestamp(data["timestamp"]):
+            return self.invalid_signature_response()
+        signer = recover_private_queue_mode_signer(
+            address, data["mode"], data["timestamp"], data["signature"]
+        )
+        if signer != data["updated_by"] or signer not in get_safe_owners(address):
+            return self.invalid_signature_response()
+        try:
+            private_queue_safe = set_private_queue_mode(
+                address,
+                data["mode"],
+                data["updated_by"],
+                data["timestamp"],
+                data["signature"],
+            )
+        except StalePrivateQueueTimestamp as exc:
+            return Response(
+                status=status.HTTP_409_CONFLICT,
+                data={"code": 2, "message": str(exc)},
+            )
+        return Response(self.get_serializer(private_queue_safe).data)

@@ -1,13 +1,18 @@
 from logging import getLogger
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Model
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 from django.utils import timezone
 
-from ..events.services.queue_service import get_queue_service
-from .cache import remove_cache_view_by_instance
+from ..events.services.queue_service import get_queue_service, loggable_event
+from .cache import (
+    CacheSafeTxsView,
+    remove_cache_view_by_instance,
+    remove_cache_view_for_addresses,
+)
 from .models import (
     ERC20Transfer,
     ERC721Transfer,
@@ -15,6 +20,7 @@ from .models import (
     ModuleTransaction,
     MultisigConfirmation,
     MultisigTransaction,
+    PrivateQueueSafe,
     SafeContract,
     SafeContractDelegate,
     SafeLastStatus,
@@ -22,6 +28,7 @@ from .models import (
     SafeStatus,
     TokenTransfer,
 )
+from .private_queue import clear_private_queue_mode_cache
 from .services.event_service import (
     build_delete_delegate_payload,
     build_event_payload,
@@ -140,12 +147,16 @@ def _process_event(
         "An instance cannot be created and deleted at the same time"
     )
 
-    logger.debug("Removing cache for object=%s", instance)
+    object_id = f"{sender.__name__}:{instance.pk}"
+    logger.debug("Removing cache for object=%s", object_id)
     remove_cache_view_by_instance(instance)
-    logger.debug("Start building payloads for created=%s object=%s", created, instance)
+    logger.debug("Start building payloads for created=%s object=%s", created, object_id)
     payloads = build_event_payload(sender, instance, deleted=deleted)
     logger.debug(
-        "End building payloads %s for created=%s object=%s", payloads, created, instance
+        "End building payloads %s for created=%s object=%s",
+        [loggable_event(payload) for payload in payloads],
+        created,
+        object_id,
     )
     for payload in payloads:
         if address := payload.get("address"):
@@ -154,7 +165,7 @@ def _process_event(
                     "[%s] Triggering send_event tasks for created=%s object=%s",
                     address,
                     created,
-                    instance,
+                    object_id,
                 )
                 queue_service = get_queue_service()
                 queue_service.send_event(payload)
@@ -163,7 +174,7 @@ def _process_event(
                     "[%s] Event will not be sent for created=%s object=%s",
                     address,
                     created,
-                    instance,
+                    object_id,
                 )
 
 
@@ -279,3 +290,29 @@ def process_delete_delegate_user_event(
     payload_event = build_delete_delegate_payload(instance)
     queue_service = get_queue_service()
     queue_service.send_event(payload_event)
+
+
+@receiver(
+    post_save,
+    sender=PrivateQueueSafe,
+    dispatch_uid="private_queue_safe.clear_mode_cache_on_save",
+)
+@receiver(
+    post_delete,
+    sender=PrivateQueueSafe,
+    dispatch_uid="private_queue_safe.clear_mode_cache_on_delete",
+)
+def clear_private_queue_mode_cache_receiver(
+    sender: type[Model], instance: PrivateQueueSafe, **kwargs
+) -> None:
+    # Clear only after commit: a concurrent reader could re-cache the old mode otherwise
+    address = instance.address
+
+    def clear_caches() -> None:
+        clear_private_queue_mode_cache(address)
+        # Cached lists were built for the old mode
+        remove_cache_view_for_addresses(
+            CacheSafeTxsView.LIST_MULTISIGTRANSACTIONS_VIEW_CACHE_KEY, [address]
+        )
+
+    transaction.on_commit(clear_caches)

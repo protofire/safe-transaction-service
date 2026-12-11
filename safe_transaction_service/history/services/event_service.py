@@ -24,6 +24,7 @@ from safe_transaction_service.history.models import (
     TokenTransfer,
     TransactionServiceEventType,
 )
+from safe_transaction_service.history.private_queue import make_events_content_free
 from safe_transaction_service.safe_messages.models import (
     SafeMessage,
     SafeMessageConfirmation,
@@ -156,7 +157,7 @@ def build_event_payload(
     for payload in payloads:
         payload["chainId"] = str(get_chain_id())
 
-    return payloads
+    return make_events_content_free(payloads)
 
 
 def is_relevant_event(
