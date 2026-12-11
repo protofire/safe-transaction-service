@@ -1460,5 +1460,5 @@ class PrivateQueueSafeResponseSerializer(serializers.Serializer):
 class PrivateQueueSafeUpdateSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=PrivateQueueMode.choices)
     updated_by = EthereumAddressField()
-    timestamp = serializers.IntegerField(min_value=1)
+    timestamp = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
     signature = HexadecimalField(min_length=65, max_length=65)

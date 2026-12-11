@@ -1,10 +1,13 @@
 import logging
+import time
+from datetime import timedelta
 from unittest import mock
 
 from django.contrib import admin
 from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from eth_account import Account
 from hexbytes import HexBytes
@@ -16,15 +19,19 @@ from safe_eth.safe import Safe
 from safe_eth.util.util import to_0x_hex_str
 
 from ...events.services.queue_service import QueueService
+from ...safe_messages.models import SafeMessage
 from ...safe_messages.tests.factories import (
     SafeMessageConfirmationFactory,
     SafeMessageFactory,
 )
+from ...utils.ethereum import get_chain_id
 from ..models import MultisigTransaction, PrivateQueueSafe
 from ..private_queue import (
     StalePrivateQueueTimestamp,
+    clear_private_queue_mode_cache,
     enforcement,
     get_private_queue_mode,
+    get_private_queue_mode_hash,
     hidden_safes_q,
     set_private_queue_mode,
 )
@@ -40,27 +47,48 @@ SIGNATURE = "0x" + "11" * 65
 READ_PERMIT_LOGGER = "safe_transaction_service.history.read_permit"
 
 
+def sign_mode_switch(
+    signer, safe: str, mode: str, timestamp: int, chain_id: int | None = None
+) -> str:
+    chain_id = get_chain_id() if chain_id is None else chain_id
+    signature = signer.unsafe_sign_hash(
+        get_private_queue_mode_hash(safe, mode, timestamp, chain_id)
+    )["signature"]
+    return to_0x_hex_str(signature)
+
+
 @override_settings(TX_SERVICE_READ_SERVICE_KEYS=[SERVICE_KEY])
 class TestPrivateQueueView(APITestCase):
     def setUp(self):
         super().setUp()
         cache.clear()
         self.safe = Account.create().address
-        self.owner = Account.create().address
+        self.signer = Account.create()
+        self.owner = self.signer.address
+        self.now = int(time.time())
         self.url = reverse("v1:history:private-queue", args=(self.safe,))
+        owners_patcher = mock.patch(
+            "safe_transaction_service.history.views.get_safe_owners",
+            return_value=[self.owner],
+        )
+        self.get_safe_owners_mock = owners_patcher.start()
+        self.addCleanup(owners_patcher.stop)
 
-    def put(self, mode="shared", timestamp=1732000000, **extra):
+    def put(self, mode="shared", offset=0, signer=None, signature=None, **data):
+        timestamp = data.pop("timestamp", self.now + offset)
+        body = {
+            "mode": mode,
+            "updatedBy": self.owner,
+            "timestamp": timestamp,
+            "signature": signature
+            or sign_mode_switch(signer or self.signer, self.safe, mode, timestamp),
+            **data,
+        }
         return self.client.put(
             self.url,
-            data={
-                "mode": mode,
-                "updatedBy": self.owner,
-                "timestamp": timestamp,
-                "signature": SIGNATURE,
-            },
+            data=body,
             format="json",
             headers={"Authorization": f"Bearer {SERVICE_KEY}"},
-            **extra,
         )
 
     def test_get_without_service_key_returns_404(self):
@@ -77,8 +105,8 @@ class TestPrivateQueueView(APITestCase):
             data={
                 "mode": "off",
                 "updatedBy": self.owner,
-                "timestamp": 1,
-                "signature": SIGNATURE,
+                "timestamp": self.now,
+                "signature": sign_mode_switch(self.signer, self.safe, "off", self.now),
             },
             format="json",
         )
@@ -100,28 +128,78 @@ class TestPrivateQueueView(APITestCase):
             },
         )
 
+    def test_responses_are_not_stored_by_shared_caches(self):
+        responses = (
+            self.client.get(
+                self.url, headers={"Authorization": f"Bearer {SERVICE_KEY}"}
+            ),
+            self.put("shared"),
+            self.put_anonymous(),
+        )
+        for response in responses:
+            with self.subTest(status=response.status_code):
+                self.assertIn("Authorization", response["Vary"])
+                self.assertIn("private", response["Cache-Control"])
+                self.assertIn("no-store", response["Cache-Control"])
+
     def test_put_sets_mode_and_returns_it(self):
-        response = self.put("shared", 1732000000)
+        response = self.put("shared")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         body = response.json()
         self.assertEqual(body["address"], self.safe)
         self.assertEqual(body["mode"], "shared")
         self.assertEqual(body["updatedBy"], self.owner)
-        self.assertEqual(body["timestamp"], 1732000000)
+        self.assertEqual(body["timestamp"], self.now)
         self.assertIsNotNone(body["enabledAt"])
         self.assertIsNotNone(body["modified"])
         get_response = self.client.get(
             self.url, headers={"Authorization": f"Bearer {SERVICE_KEY}"}
         )
         self.assertEqual(get_response.json(), body)
+        self.get_safe_owners_mock.assert_called_with(self.safe)
 
     def test_put_invalid_body_returns_400(self):
         self.assertEqual(self.put("invalid").status_code, 400)
+        self.assertEqual(self.put(timestamp=2**63).status_code, 400)
+
+    def test_put_without_a_valid_owner_signature_returns_403(self):
+        other = Account.create()
+        invalid = {
+            "signed by another account": self.put(signer=other),
+            "signed for another mode": self.put(
+                signature=sign_mode_switch(self.signer, self.safe, "off", self.now)
+            ),
+            "signed for another Safe": self.put(
+                signature=sign_mode_switch(
+                    self.signer, Account.create().address, "shared", self.now
+                )
+            ),
+            "signed for another chain": self.put(
+                signature=sign_mode_switch(
+                    self.signer, self.safe, "shared", self.now, get_chain_id() + 1
+                )
+            ),
+            "not an EOA signature": self.put(signature=SIGNATURE),
+            "timestamp too old": self.put(offset=-601),
+            "timestamp in the future": self.put(offset=601),
+        }
+        self.get_safe_owners_mock.return_value = [other.address]
+        invalid["signer not an owner"] = self.put()
+        for case, response in invalid.items():
+            with self.subTest(case=case):
+                self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(PrivateQueueSafe.objects.exists())
+
+    def test_put_accepts_timestamps_within_10_minutes(self):
+        for offset in (-600, 600):
+            with self.subTest(offset=offset):
+                PrivateQueueSafe.objects.all().delete()
+                self.assertEqual(self.put("shared", offset).status_code, 200)
 
     def test_put_stale_timestamp_returns_409(self):
         self.assertEqual(self.put("shared", 100).status_code, 200)
-        for timestamp in (100, 99):
-            self.assertEqual(self.put("links", timestamp).status_code, 409)
+        for offset in (100, 99):
+            self.assertEqual(self.put("links", offset).status_code, 409)
         self.assertEqual(PrivateQueueSafe.objects.get().mode, "shared")
         self.assertEqual(self.put("links", 101).status_code, 200)
 
@@ -154,19 +232,29 @@ class TestSetPrivateQueueMode(TestCase):
             safe=self.other_safe, ethereum_tx=None
         )
         self.executed = MultisigTransactionFactory(safe=self.safe)
-        SafeMessageFactory(
+        self.public_message = SafeMessageFactory(
             safe=self.safe, message_hash=to_0x_hex_str(fast_keccak_text("message"))
+        )
+        # Created before the Safe went private
+        SafeMessage.objects.filter(pk=self.public_message.pk).update(
+            created=timezone.now() - timedelta(days=1)
+        )
+
+    def create_private_message(self) -> SafeMessage:
+        return SafeMessageFactory(
+            safe=self.safe, message_hash=to_0x_hex_str(fast_keccak_text("private"))
         )
 
     def switch(self, mode, timestamp):
         return set_private_queue_mode(self.safe, mode, self.owner, timestamp, SIGNATURE)
 
     @override_settings(PRIVATE_QUEUE_ENFORCEMENT="enforce")
-    def test_switch_to_off_deletes_pending_txs_and_messages_keeps_executed(self):
-        from ...safe_messages.models import SafeMessage
-
+    def test_switch_to_off_deletes_pending_txs_and_private_messages_keeps_executed(
+        self,
+    ):
         self.create_queue()
         self.switch("shared", 1)
+        self.create_private_message()
         self.assertEqual(MultisigTransaction.objects.count(), 4)
         with mock.patch.object(QueueService, "send_event") as send_event_mock:
             self.switch("off", 2)
@@ -174,7 +262,10 @@ class TestSetPrivateQueueMode(TestCase):
             list(MultisigTransaction.objects.filter(safe=self.safe)), [self.executed]
         )
         self.assertEqual(MultisigTransaction.objects.count(), 2)  # Other safe kept
-        self.assertEqual(SafeMessage.objects.filter(safe=self.safe).count(), 0)
+        # Messages from before the Safe went private stay
+        self.assertEqual(
+            list(SafeMessage.objects.filter(safe=self.safe)), [self.public_message]
+        )
         self.assertIn(
             mock.call(
                 {
@@ -207,16 +298,40 @@ class TestSetPrivateQueueMode(TestCase):
         self.assertFalse(any("safeTxHash" in payload for payload in payloads))
 
     @override_settings(PRIVATE_QUEUE_ENFORCEMENT="enforce")
-    def test_switch_to_shared_deletes_nothing(self):
+    def test_switch_to_a_private_mode_deletes_nothing(self):
+        self.create_queue()
+        self.switch("links", 1)
+        self.switch("shared", 2)
+        self.create_private_message()
+        self.assertEqual(MultisigTransaction.objects.count(), 4)
+        self.assertEqual(SafeMessage.objects.filter(safe=self.safe).count(), 2)
+
+    @override_settings(PRIVATE_QUEUE_ENFORCEMENT="enforce")
+    def test_switch_from_shared_to_links_deletes_the_shared_queue(self):
         self.create_queue()
         self.switch("shared", 1)
-        self.switch("links", 2)
-        self.assertEqual(MultisigTransaction.objects.count(), 4)
+        self.create_private_message()
+        with mock.patch.object(QueueService, "send_event") as send_event_mock:
+            self.switch("links", 2)
+        self.assertEqual(
+            list(MultisigTransaction.objects.filter(safe=self.safe)), [self.executed]
+        )
+        self.assertEqual(
+            list(SafeMessage.objects.filter(safe=self.safe)), [self.public_message]
+        )
+        self.assertEqual(
+            [call.args[0] for call in send_event_mock.call_args_list],
+            [
+                {
+                    "type": "PRIVATE_QUEUE_UPDATED",
+                    "address": self.safe,
+                    "chainId": mock.ANY,
+                }
+            ],
+        )
 
     @override_settings(PRIVATE_QUEUE_ENFORCEMENT="log")
     def test_switch_to_off_in_log_mode_deletes_nothing(self):
-        from ...safe_messages.models import SafeMessage
-
         self.create_queue()
         self.switch("shared", 1)
         with mock.patch.object(QueueService, "send_event") as send_event_mock:
@@ -262,13 +377,29 @@ class TestSetPrivateQueueMode(TestCase):
         with self.captureOnCommitCallbacks(execute=False) as callbacks:
             self.switch("shared", 1)
             # A concurrent reader would still see the old committed mode and cache it
-            cache.set(f"private_queue_mode:{self.safe}", "off", 60)
+            cache.set(f"private_queue_mode:{self.safe}:0", "off", 60)
             self.assertEqual(get_private_queue_mode(self.safe), "off")
         self.assertTrue(callbacks)
         # Not yet committed: the stale value is still cached
         self.assertEqual(get_private_queue_mode(self.safe), "off")
         for callback in callbacks:
             callback()
+        self.assertEqual(get_private_queue_mode(self.safe), "shared")
+
+    def test_mode_read_during_a_switch_is_not_cached_for_later_readers(self):
+        original_set = cache.set
+
+        def switch_before_storing(key, value, *args, **kwargs):
+            if key == f"private_queue_mode:{self.safe}:0":
+                # The reader read `off` from the database, then the switch committed
+                # and cleared the cache before the reader stored what it read
+                self.assertEqual(value, "off")
+                PrivateQueueSafe.objects.create(address=self.safe, mode="shared")
+                clear_private_queue_mode_cache(self.safe)
+            return original_set(key, value, *args, **kwargs)
+
+        with mock.patch.object(cache, "set", side_effect=switch_before_storing):
+            self.assertEqual(get_private_queue_mode(self.safe), "off")
         self.assertEqual(get_private_queue_mode(self.safe), "shared")
 
     def test_hidden_safes_q(self):
@@ -310,6 +441,7 @@ class TestPublicWritesRefusedInLinksMode(PrivateQueueFixturesMixin, APITestCase)
         PrivateQueueSafe.objects.update_or_create(
             address=self.safe_address, defaults={"mode": mode}
         )
+        clear_private_queue_mode_cache(self.safe_address)
 
     def proposal_url(self, version: str) -> str:
         return reverse(
@@ -376,7 +508,6 @@ class TestPublicWritesRefusedInLinksMode(PrivateQueueFixturesMixin, APITestCase)
         return (
             None,
             f"Bearer {SERVICE_KEY}",
-            self.owner_permit(),
         )
 
     def test_links_mode_refuses_proposal_and_confirmation(self):
@@ -400,6 +531,48 @@ class TestPublicWritesRefusedInLinksMode(PrivateQueueFixturesMixin, APITestCase)
         self.assertFalse(MultisigTransaction.objects.filter(nonce=10).exists())
         self.assertEqual(self.pending_tx.confirmations.count(), 1)
 
+    def post_creations(self, authorization=None):
+        headers = {"Authorization": authorization} if authorization else {}
+        return {
+            route: self.client.post(
+                reverse(route, args=(self.safe_address,)),
+                {},
+                format="json",
+                headers=headers,
+            )
+            for route in (
+                "v1:safe_messages:safe-messages",
+                "v1:account_abstraction:safe-operations",
+            )
+        }
+
+    def test_links_mode_refuses_messages_and_safe_operations_without_service_key(
+        self,
+    ):
+        self.set_mode("links")
+        for route, response in self.post_creations().items():
+            with self.subTest(route=route):
+                self.assertEqual(
+                    response.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY
+                )
+                self.assertEqual(response.json(), REFUSAL)
+        # The gateway lets owners write them: the body is validated as usual
+        for route, response in self.post_creations(f"Bearer {SERVICE_KEY}").items():
+            with self.subTest(route=route, authorization="service"):
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_messages_and_safe_operations_not_refused_outside_links_mode(self):
+        for mode in ("off", "shared"):
+            self.set_mode(mode)
+            for route, response in self.post_creations().items():
+                with self.subTest(mode=mode, route=route):
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.set_mode("links")
+        with override_settings(PRIVATE_QUEUE_ENFORCEMENT="off"):
+            for route, response in self.post_creations().items():
+                with self.subTest(enforcement="off", route=route):
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
     def test_links_mode_hidden_confirmation_looks_missing_for_non_entitled(self):
         self.set_mode("links")
         missing = self.client.post(
@@ -419,7 +592,7 @@ class TestPublicWritesRefusedInLinksMode(PrivateQueueFixturesMixin, APITestCase)
                     version, f"Bearer {SERVICE_KEY}", nonce=nonce
                 )
                 self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        response = self.post_confirmation(self.owner_permit())
+        response = self.post_confirmation(f"Bearer {SERVICE_KEY}")
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
 
     def test_off_mode_and_off_enforcement_unchanged(self):
@@ -451,7 +624,7 @@ class TestPublicWritesRefusedInLinksMode(PrivateQueueFixturesMixin, APITestCase)
 
     def test_posts_do_not_log_bodies_or_authorization(self):
         self.set_mode("shared")
-        authorization = self.owner_permit()
+        authorization = f"Bearer {SERVICE_KEY}"
         calldata = "0x" + "ab" * 36
         proposal = self.proposal(data=calldata)
         proposal["signature"] = self.sign_proposal(proposal)

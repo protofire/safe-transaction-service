@@ -16,6 +16,7 @@ from safe_transaction_service.history.read_permit import (
     PrivateQueueQuerysetMixin,
     hides_pending,
     not_found,
+    refuse_unentitled_write,
 )
 
 from . import pagination, serializers
@@ -149,6 +150,8 @@ class SafeMessagesView(PrivateQueueQuerysetMixin, ListCreateAPIView):
                     "arguments": [address],
                 },
             )
+        if refusal := refuse_unentitled_write(request, address):
+            return refusal
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
