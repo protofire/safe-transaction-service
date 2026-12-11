@@ -19,8 +19,8 @@ from ...safe_messages.tests.factories import (
 )
 from ..cache import CacheSafeTxsView
 from ..models import PrivateQueueSafe
+from ..private_queue import clear_private_queue_mode_cache
 from .factories import MultisigConfirmationFactory, MultisigTransactionFactory
-from .test_read_permit import build_permit_token
 
 SERVICE_KEY = "service-key"
 SERVICE_AUTHORIZATION = f"Bearer {SERVICE_KEY}"
@@ -79,11 +79,6 @@ class PrivateQueueFixturesMixin(SafeTestCaseMixin):
     def make_private(self, mode: str = "shared") -> None:
         PrivateQueueSafe.objects.update_or_create(
             address=self.safe_address, defaults={"mode": mode}
-        )
-
-    def owner_permit(self) -> str:
-        return "Bearer " + build_permit_token(
-            self.owner, self.owner.address, self.safe_address, self.chain_id
         )
 
     def remove_view_cache(self) -> None:
@@ -206,42 +201,23 @@ class TestPrivateQueueHiding(PrivateQueueFixturesMixin, APITestCase):
             self.assert_like_missing(response, missing_response, hidden, missing)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
-    def test_service_key_and_owner_permit_see_everything(self):
-        for authorization in (SERVICE_AUTHORIZATION, self.owner_permit()):
-            for version in VERSIONS:
-                with self.subTest(version=version, authorization=authorization[:20]):
-                    response = self.get(self.list_url(version), authorization)
-                    self.assertEqual(response.data["count"], 3)
-                    self.assertEqual(response.data["count_unique_nonce"], 3)
-                    response = self.get(
-                        self.detail_url(version, self.pending_tx.safe_tx_hash),
-                        authorization,
-                    )
-                    self.assertEqual(response.status_code, status.HTTP_200_OK)
-                    self.assertFalse(response.data["is_executed"])
-            response = self.get(
-                self.confirmations_url(self.pending_tx.safe_tx_hash), authorization
-            )
-            self.assertEqual(response.data["count"], 1)
-
-    def test_other_safe_permit_and_non_owner_permit_are_anonymous(self):
-        other_owner = Account.create()
-        other_safe = self.deploy_test_safe(owners=[other_owner.address]).address
-        non_owner = Account.create()
-        for authorization in (
-            "Bearer "
-            + build_permit_token(
-                other_owner, other_owner.address, other_safe, self.chain_id
-            ),
-            "Bearer "
-            + build_permit_token(
-                non_owner, non_owner.address, self.safe_address, self.chain_id
-            ),
-        ):
-            for version in VERSIONS:
-                with self.subTest(version=version):
-                    response = self.get(self.list_url(version), authorization)
-                    self.assertEqual(response.data["count"], 1)
+    def test_service_key_sees_everything(self):
+        authorization = SERVICE_AUTHORIZATION
+        for version in VERSIONS:
+            with self.subTest(version=version):
+                response = self.get(self.list_url(version), authorization)
+                self.assertEqual(response.data["count"], 3)
+                self.assertEqual(response.data["count_unique_nonce"], 3)
+                response = self.get(
+                    self.detail_url(version, self.pending_tx.safe_tx_hash),
+                    authorization,
+                )
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertFalse(response.data["is_executed"])
+        response = self.get(
+            self.confirmations_url(self.pending_tx.safe_tx_hash), authorization
+        )
+        self.assertEqual(response.data["count"], 1)
 
     def test_executed_rows_unchanged_for_private_safe(self):
         executed = self.executed_tx.safe_tx_hash
@@ -405,6 +381,25 @@ class TestPrivateQueueHiding(PrivateQueueFixturesMixin, APITestCase):
             with transaction.atomic():
                 self.make_private("shared")
         self.assertEqual(self.get(url).data["count"], 1)
+
+    def test_view_cache_built_for_the_old_mode_is_not_served_after_a_switch(self):
+        with override_settings(CACHE_VIEW_DEFAULT_TIMEOUT=60):
+            for version in VERSIONS:
+                with self.subTest(version=version):
+                    self.make_private("off")
+                    clear_private_queue_mode_cache(self.safe_address)
+                    self.remove_view_cache()
+                    url = self.list_url(version)
+                    # Cached for the anonymous while the Safe is public; a request that
+                    # raced the switch can store it after the switch cleared the view cache
+                    self.assertEqual(self.get(url).data["count"], 3)
+                    self.make_private("shared")
+                    clear_private_queue_mode_cache(self.safe_address)
+                    response = self.get(url)
+                    self.assertEqual(response.data["count"], 1)
+                    self.assertNotIn(
+                        self.pending_tx.safe_tx_hash, response.content.decode()
+                    )
 
     def test_log_mode_hides_nothing_and_logs(self):
         with override_settings(PRIVATE_QUEUE_ENFORCEMENT="log"):

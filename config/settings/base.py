@@ -377,7 +377,7 @@ REST_FRAMEWORK = {
         # 'rest_framework.authentication.BasicAuthentication',
         "rest_framework.authentication.SessionAuthentication",
         "rest_framework.authentication.TokenAuthentication",
-        "safe_transaction_service.history.read_permit.OwnerPermitAuthentication",
+        "safe_transaction_service.history.read_permit.ServiceKeyAuthentication",
     ),
     "DEFAULT_VERSIONING_CLASS": "rest_framework.versioning.NamespaceVersioning",
     "ALLOWED_VERSIONS": ["v1", "v2"],
@@ -867,18 +867,11 @@ DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION = env.bool(
     "DISABLE_CREATION_MULTISIG_TRANSACTIONS_WITH_DELEGATE_CALL_OPERATION", default=False
 )
 
-# Pending multisig txs read access (owner ReadPermit / service keys)
+# Pending multisig txs read access (service keys)
 # ------------------------------------------------------------------------------
 PRIVATE_QUEUE_ENFORCEMENT = env.str("PRIVATE_QUEUE_ENFORCEMENT", default="off").lower()
 if PRIVATE_QUEUE_ENFORCEMENT not in ("off", "log", "enforce"):
     raise ImproperlyConfigured("PRIVATE_QUEUE_ENFORCEMENT must be off, log or enforce")
-READ_PERMIT_DOMAIN_NAME = env.str(
-    "READ_PERMIT_DOMAIN_NAME", default="Private queue read permit"
-)
-READ_PERMIT_MAX_TTL_SECONDS = env.int("READ_PERMIT_MAX_TTL_SECONDS", default=86400)
-READ_PERMIT_OWNERS_CACHE_SECONDS = env.int(
-    "READ_PERMIT_OWNERS_CACHE_SECONDS", default=60
-)
 TX_SERVICE_READ_SERVICE_KEYS = [
     key for key in env.list("TX_SERVICE_READ_SERVICE_KEYS", default=[]) if key
 ]

@@ -1,14 +1,11 @@
 import base64
 import json
-import time
 from unittest import mock
 
-from django.conf import settings
 from django.test import override_settings
 from django.urls import reverse
 
 from eth_account import Account
-from eth_account.messages import encode_typed_data
 from hexbytes import HexBytes
 from rest_framework import status
 from rest_framework.test import APIRequestFactory, APITestCase
@@ -17,11 +14,10 @@ from safe_eth.safe.tests.safe_test_case import SafeTestCaseMixin
 from safe_eth.util.util import to_0x_hex_str
 
 from ...events.services.queue_service import QueueService
-from ..helpers import DelegateSignatureHelperV2
 from ..models import MultisigConfirmation, MultisigTransaction
 from ..read_permit import (
-    OwnerPermitAuthentication,
     ReadPrincipal,
+    ServiceKeyAuthentication,
     is_entitled,
 )
 from ..services.event_service import build_event_payload
@@ -32,94 +28,32 @@ ERC20_TRANSFER = HexBytes(
 )
 
 
-def build_permit_token(
-    signer: Account,
-    owner: str,
-    safe: str,
-    chain_id: int,
-    expiry: int | None = None,
-    domain_name: str | None = None,
-) -> str:
-    expiry = int(time.time()) + 3600 if expiry is None else expiry
-    signable = encode_typed_data(
-        full_message={
-            "types": {
-                "EIP712Domain": [
-                    {"name": "name", "type": "string"},
-                    {"name": "version", "type": "string"},
-                    {"name": "chainId", "type": "uint256"},
-                ],
-                "ReadPermit": [
-                    {"name": "safe", "type": "address"},
-                    {"name": "owner", "type": "address"},
-                    {"name": "expiry", "type": "uint256"},
-                ],
-            },
-            "primaryType": "ReadPermit",
-            "domain": {
-                "name": domain_name or settings.READ_PERMIT_DOMAIN_NAME,
-                "version": "1",
-                "chainId": chain_id,
-            },
-            "message": {"safe": safe, "owner": owner, "expiry": expiry},
-        }
-    )
-    sig = to_0x_hex_str(signer.sign_message(signable).signature)
-    permit = {
-        "owner": owner,
-        "safe": safe,
-        "chainId": chain_id,
-        "expiry": expiry,
-        "sig": sig,
-    }
-    return base64.urlsafe_b64encode(json.dumps(permit).encode()).rstrip(b"=").decode()
-
-
-class TestOwnerPermitAuthentication(SafeTestCaseMixin, APITestCase):
-    def setUp(self):
-        super().setUp()
-        self.owner = Account.create()
-        self.safe = Account.create().address
-        self.chain_id = self.ethereum_client.get_chain_id()
-
+class TestServiceKeyAuthentication(APITestCase):
     def authenticate(self, authorization: str | None):
         headers = {"HTTP_AUTHORIZATION": authorization} if authorization else {}
         request = APIRequestFactory().get("/", **headers)
-        return OwnerPermitAuthentication().authenticate(request)
+        return ServiceKeyAuthentication().authenticate(request)
 
-    def bearer(self, **kwargs) -> str:
-        params = {
-            "signer": self.owner,
-            "owner": self.owner.address,
-            "safe": self.safe,
-            "chain_id": self.chain_id,
-        }
-        params.update(kwargs)
-        return "Bearer " + build_permit_token(**params)
+    def test_service_key(self):
+        self.assertIsNone(self.authenticate("Bearer service-key"))
+        with override_settings(TX_SERVICE_READ_SERVICE_KEYS=["service-key"]):
+            user, principal = self.authenticate("Bearer service-key")
+            self.assertFalse(user.is_authenticated)
+            self.assertEqual(principal, ReadPrincipal(service=True))
+            self.assertIsNone(self.authenticate("Bearer service-key-2"))
 
-    def test_valid_permit(self):
-        user, principal = self.authenticate(self.bearer())
-        self.assertFalse(user.is_authenticated)
-        self.assertEqual(
-            principal, ReadPrincipal(owner=self.owner.address, safe=self.safe)
-        )
-
-    def test_invalid_permits_are_anonymous(self):
-        now = int(time.time())
-        delegate_hash, _ = DelegateSignatureHelperV2.calculate_hash_and_preimage(
-            self.owner.address, self.chain_id
-        )
-        delegate_sig = to_0x_hex_str(
-            self.owner.unsafe_sign_hash(delegate_hash)["signature"]
-        )
-        delegate_permit = base64.urlsafe_b64encode(
+    @override_settings(TX_SERVICE_READ_SERVICE_KEYS=["service-key"])
+    def test_other_credentials_are_anonymous(self):
+        signer = Account.create()
+        # A former owner read permit is not a credential anymore
+        permit = base64.urlsafe_b64encode(
             json.dumps(
                 {
-                    "owner": self.owner.address,
-                    "safe": self.safe,
-                    "chainId": self.chain_id,
-                    "expiry": now + 3600,
-                    "sig": delegate_sig,
+                    "owner": signer.address,
+                    "safe": Account.create().address,
+                    "chainId": 1,
+                    "expiry": 2**31,
+                    "sig": "0x" + "11" * 65,
                 }
             ).encode()
         ).decode()
@@ -127,28 +61,21 @@ class TestOwnerPermitAuthentication(SafeTestCaseMixin, APITestCase):
             None,
             "Bearer",
             "Bearer some-api-key",
-            "Bearer " + base64.urlsafe_b64encode(b"not json").decode(),
-            "Bearer " + base64.urlsafe_b64encode(b'{"owner": 1}').decode(),
-            "Bearer " + delegate_permit,
-            self.bearer(domain_name="Another environment"),
-            self.bearer(chain_id=self.chain_id + 1),
-            self.bearer(expiry=now - 1),
-            self.bearer(expiry=now + settings.READ_PERMIT_MAX_TTL_SECONDS + 60),
-            self.bearer(signer=Account.create()),
-            "Token "
-            + build_permit_token(
-                self.owner, self.owner.address, self.safe, self.chain_id
-            ),
+            "Bearer " + permit,
+            "Token service-key",
+            "Bearer service-key extra",
         ):
             with self.subTest(authorization=authorization):
                 self.assertIsNone(self.authenticate(authorization))
 
-    def test_service_key(self):
-        self.assertIsNone(self.authenticate("Bearer service-key"))
-        with override_settings(TX_SERVICE_READ_SERVICE_KEYS=["service-key"]):
-            _, principal = self.authenticate("Bearer service-key")
-            self.assertEqual(principal, ReadPrincipal(service=True))
-            self.assertIsNone(self.authenticate("Bearer service-key-2"))
+    def test_is_entitled_only_with_service_key(self):
+        safe = Account.create().address
+        self.assertTrue(
+            is_entitled(mock.MagicMock(auth=ReadPrincipal(service=True)), safe)
+        )
+        for auth in (None, ReadPrincipal(), "token"):
+            with self.subTest(auth=auth):
+                self.assertFalse(is_entitled(mock.MagicMock(auth=auth), safe))
 
 
 class TestPendingTxCacheHeaders(SafeTestCaseMixin, APITestCase):
@@ -169,12 +96,6 @@ class TestPendingTxCacheHeaders(SafeTestCaseMixin, APITestCase):
         )
         self.executed_tx = MultisigTransactionFactory(
             safe=self.safe_address, data=ERC20_TRANSFER, trusted=True
-        )
-
-    def owner_permit(self, safe: str | None = None, signer: Account | None = None):
-        signer = signer or self.owner
-        return "Bearer " + build_permit_token(
-            signer, signer.address, safe or self.safe_address, self.chain_id
         )
 
     def get(self, url: str, authorization: str | None = None):
@@ -235,7 +156,6 @@ class TestPendingTxCacheHeaders(SafeTestCaseMixin, APITestCase):
             )
         callers = {
             "anonymous": None,
-            "owner": self.owner_permit(),
             "service": "Bearer service-key",
         }
         for name, url in urls.items():
@@ -309,30 +229,22 @@ class TestPendingTxCacheHeaders(SafeTestCaseMixin, APITestCase):
                                 conditional, self.header_values(response, "Vary")
                             )
 
-    @override_settings(
-        CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
-    )
-    def test_owners_cache(self):
-        request = mock.MagicMock(
-            auth=ReadPrincipal(owner=self.owner.address, safe=self.safe_address)
-        )
-        with mock.patch(
-            "safe_transaction_service.history.read_permit.get_safe_owners",
-            return_value=[self.owner.address],
-        ) as get_safe_owners_mock:
-            self.assertTrue(is_entitled(request, self.safe_address))
-            self.assertTrue(is_entitled(request, self.safe_address))
-            self.assertFalse(is_entitled(request, Account.create().address))
-            get_safe_owners_mock.assert_called_once_with(self.safe_address)
 
-
-class TestEventPayloadsWithoutData(SafeTestCaseMixin, APITestCase):
+class TestEventPayloadsOfPublicSafes(SafeTestCaseMixin, APITestCase):
     @mock.patch.object(QueueService, "send_event")
-    def test_payloads(self, send_event_mock):
-        pending_tx = MultisigTransactionFactory(ethereum_tx=None, data=ERC20_TRANSFER)
-        payload = build_event_payload(MultisigTransaction, pending_tx)[0]
-        self.assertEqual(payload["type"], "PENDING_MULTISIG_TRANSACTION")
-        self.assertNotIn("data", payload)
+    def test_payloads_keep_data(self, send_event_mock):
+        # Events of private Safes are replaced by PRIVATE_QUEUE_UPDATED, public ones are unchanged
+        for enforcement in ("off", "log", "enforce"):
+            with (
+                self.subTest(enforcement=enforcement),
+                override_settings(PRIVATE_QUEUE_ENFORCEMENT=enforcement),
+            ):
+                pending_tx = MultisigTransactionFactory(
+                    ethereum_tx=None, data=ERC20_TRANSFER
+                )
+                payload = build_event_payload(MultisigTransaction, pending_tx)[0]
+                self.assertEqual(payload["type"], "PENDING_MULTISIG_TRANSACTION")
+                self.assertEqual(payload["data"], to_0x_hex_str(ERC20_TRANSFER))
 
         confirmation = MultisigConfirmationFactory(multisig_transaction=pending_tx)
         payload = build_event_payload(MultisigConfirmation, confirmation)[0]
