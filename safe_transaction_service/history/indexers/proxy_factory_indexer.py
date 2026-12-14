@@ -30,7 +30,12 @@ class ProxyFactoryIndexerProvider:
     def get_new_instance(cls) -> "ProxyFactoryIndexer":
         from django.conf import settings
 
-        return ProxyFactoryIndexer(EthereumClient(settings.ETHEREUM_NODE_URL))
+        return ProxyFactoryIndexer(
+            EthereumClient(
+                settings.ETHEREUM_NODE_URL,
+                batch_request_max_size=settings.ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE,
+            )
+        )
 
     @classmethod
     def del_singleton(cls):
