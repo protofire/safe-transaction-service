@@ -47,7 +47,10 @@ class InternalTxIndexerProvider:
             instance_class = InternalTxIndexer
 
         return instance_class(
-            EthereumClient(settings.ETHEREUM_TRACING_NODE_URL),
+            EthereumClient(
+                settings.ETHEREUM_TRACING_NODE_URL,
+                batch_request_max_size=settings.ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE,
+            ),
         )
 
     @classmethod

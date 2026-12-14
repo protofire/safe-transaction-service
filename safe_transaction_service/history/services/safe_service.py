@@ -74,7 +74,10 @@ class SafeServiceProvider:
 
             ethereum_client = get_auto_ethereum_client()
             ethereum_tracing_client = (
-                EthereumClient(settings.ETHEREUM_TRACING_NODE_URL)
+                EthereumClient(
+                    settings.ETHEREUM_TRACING_NODE_URL,
+                    batch_request_max_size=settings.ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE,
+                )
                 if settings.ETHEREUM_TRACING_NODE_URL
                 else None
             )

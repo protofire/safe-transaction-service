@@ -590,6 +590,10 @@ REDIS_POOL_MAX_CONNECTIONS = env("REDIS_POOL_MAX_CONNECTIONS", default=300)
 # Ethereum RPC
 # ------------------------------------------------------------------------------
 ETHEREUM_NODE_URL = env("ETHEREUM_NODE_URL", default=None)
+# Same env var safe-eth-py `get_auto_ethereum_client` reads; indexers build their own clients
+ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE = env.int(
+    "ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE", default=500
+)
 HIDE_ETHEREUM_RPC = env.bool(
     "HIDE_ETHEREUM_RPC", default=False
 )  # Don't expose the Ethereum RPC URL

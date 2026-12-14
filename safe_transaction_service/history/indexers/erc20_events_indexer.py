@@ -42,7 +42,10 @@ class Erc20EventsIndexerProvider:
         from django.conf import settings
 
         return Erc20EventsIndexer(
-            EthereumClient(settings.ETHEREUM_NODE_URL),
+            EthereumClient(
+                settings.ETHEREUM_NODE_URL,
+                batch_request_max_size=settings.ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE,
+            ),
             eth_erc20_load_addresses_chunk_size=settings.ETH_ERC20_LOAD_ADDRESSES_CHUNK_SIZE,
         )
 

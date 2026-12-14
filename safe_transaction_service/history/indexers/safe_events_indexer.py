@@ -48,7 +48,12 @@ class SafeEventsIndexerProvider:
 
     @classmethod
     def get_new_instance(cls) -> "SafeEventsIndexer":
-        return SafeEventsIndexer(EthereumClient(settings.ETHEREUM_NODE_URL))
+        return SafeEventsIndexer(
+            EthereumClient(
+                settings.ETHEREUM_NODE_URL,
+                batch_request_max_size=settings.ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE,
+            )
+        )
 
     @classmethod
     def del_singleton(cls):
