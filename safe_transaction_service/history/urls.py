@@ -94,6 +94,11 @@ urlpatterns = [
         views.SafeMultisigConfirmationsView.as_view(),
         name="multisig-transaction-confirmations",
     ),
+    path(
+        "safes/<str:address>/private-queue/",
+        views.PrivateQueueSafeView.as_view(),
+        name="private-queue",
+    ),
     path("modules/<str:address>/safes/", views.ModulesView.as_view(), name="modules"),
     path("owners/<str:address>/safes/", views.OwnersView.as_view(), name="owners"),
     path(

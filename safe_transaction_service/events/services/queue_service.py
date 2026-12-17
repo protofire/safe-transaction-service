@@ -12,6 +12,16 @@ from pika.exchange_type import ExchangeType
 
 logger = logging.getLogger(__name__)
 
+LOGGED_EVENT_FIELDS = ("type", "address", "safeTxHash", "chainId")
+
+
+def loggable_event(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Events can carry the content of transactions of a private queue (`to`, `data`,
+    `value`...), so only identifying fields are logged
+    """
+    return {key: payload[key] for key in LOGGED_EVENT_FIELDS if key in payload}
+
 
 class BrokerConnection:
     def __init__(self):
@@ -134,12 +144,12 @@ class QueueService:
             return 0
 
         if broker_connection.publish(event):
-            logger.debug("Event correctly sent: %s", event)
+            logger.debug("Event correctly sent: %s", loggable_event(payload))
             self.release_connection(broker_connection)
             return self.send_unsent_events() + 1
 
         logger.warning("Unable to send the event due to a connection error")
-        logger.debug("Adding %s to unsent messages", payload)
+        logger.debug("Adding %s to unsent messages", loggable_event(payload))
         self.unsent_events.append(event)
         # As the message cannot be sent, we don't want to send the problematic connection back to the pool, only reduce the number of total connections
         self.release_connection(None)
@@ -184,4 +194,7 @@ class MockedQueueService:
     """
 
     def send_event(self, event: dict[str, Any]):
-        logger.debug("MockedQueueService: Not sending event with payload %s", event)
+        logger.debug(
+            "MockedQueueService: Not sending event with payload %s",
+            loggable_event(event),
+        )
