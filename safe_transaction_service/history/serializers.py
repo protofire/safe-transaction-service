@@ -53,13 +53,30 @@ from .models import (
     ModuleTransaction,
     MultisigConfirmation,
     MultisigTransaction,
+    PrivateQueueMode,
     SafeContract,
     SafeContractDelegate,
     TransferDict,
 )
+from .read_permit import context_hides_pending
 from .services.safe_service import SafeCreationInfo
 
 logger = logging.getLogger(__name__)
+
+
+LOGGED_MULTISIG_TRANSACTION_FIELDS = ("safe_tx_hash", "safe")
+LOGGED_MULTISIG_CONFIRMATION_FIELDS = (
+    "multisig_transaction-hash",
+    "signature_type",
+)
+
+
+def log_extra_data(model_dict: dict[str, Any], fields: tuple[str, ...]) -> dict:
+    """
+    Proposals and confirmations of a private queue must not leak to the logs, so only
+    identifying fields are logged: no signatures, calldata or transaction content
+    """
+    return {"extra_data": {field: model_dict.get(field) for field in fields}}
 
 
 def get_data_decoded_from_data(data: bytes, address: ChecksumAddress | None = None):
@@ -96,6 +113,12 @@ class SafeMultisigConfirmationSerializer(serializers.Serializer):
             raise NotFound(
                 f"Multisig transaction with safe-tx-hash={safe_tx_hash} was not found"
             ) from exc
+        if multisig_transaction.ethereum_tx_id is None and context_hides_pending(
+            self.context, multisig_transaction.safe
+        ):
+            raise NotFound(
+                f"Multisig transaction with safe-tx-hash={safe_tx_hash} was not found"
+            )
 
         if multisig_transaction.executed:
             raise ValidationError(
@@ -165,7 +188,10 @@ class SafeMultisigConfirmationSerializer(serializers.Serializer):
         ):
             logger.info(
                 f"Multisigconfirmation {'Created' if created else 'Updated'}",
-                extra={"extra_data": multisig_confirmation.to_dict()},
+                extra=log_extra_data(
+                    multisig_confirmation.to_dict(),
+                    LOGGED_MULTISIG_CONFIRMATION_FIELDS,
+                ),
             )
             multisig_confirmations.append(multisig_confirmation)
 
@@ -371,9 +397,9 @@ class SafeMultisigTransactionSerializer(SafeMultisigTxSerializer):
 
         logger.info(
             f"MultisigTransaction {'Created' if created else 'Updated'}",
-            extra={
-                "extra_data": multisig_transaction.to_dict(),
-            },
+            extra=log_extra_data(
+                multisig_transaction.to_dict(), LOGGED_MULTISIG_TRANSACTION_FIELDS
+            ),
         )
 
         for (
@@ -392,9 +418,10 @@ class SafeMultisigTransactionSerializer(SafeMultisigTxSerializer):
         ):
             logger.info(
                 f"MultisigConfirmation {'Created' if created else 'Updated'}",
-                extra={
-                    "extra_data": multisig_confirmation.to_dict(),
-                },
+                extra=log_extra_data(
+                    multisig_confirmation.to_dict(),
+                    LOGGED_MULTISIG_CONFIRMATION_FIELDS,
+                ),
             )
         return multisig_transaction
 
@@ -589,6 +616,10 @@ class SafeMultisigTransactionDeleteSerializer(serializers.Serializer):
             )
         except MultisigTransaction.DoesNotExist:
             raise Http404("Multisig transaction not found") from None
+        if multisig_tx.ethereum_tx_id is None and context_hides_pending(
+            self.context, multisig_tx.safe
+        ):
+            raise Http404("Multisig transaction not found")
 
         if multisig_tx.executed:
             raise ValidationError("Executed transactions cannot be deleted")
@@ -1415,3 +1446,19 @@ class CodeErrorResponse(serializers.Serializer):
     code = serializers.IntegerField()
     message = serializers.CharField()
     arguments = serializers.ListField()
+
+
+class PrivateQueueSafeResponseSerializer(serializers.Serializer):
+    address = EthereumAddressField()
+    mode = serializers.ChoiceField(choices=PrivateQueueMode.choices)
+    enabled_at = serializers.DateTimeField(allow_null=True)
+    updated_by = EthereumAddressField(allow_null=True)
+    timestamp = serializers.IntegerField(source="signed_timestamp")
+    modified = serializers.DateTimeField(allow_null=True)
+
+
+class PrivateQueueSafeUpdateSerializer(serializers.Serializer):
+    mode = serializers.ChoiceField(choices=PrivateQueueMode.choices)
+    updated_by = EthereumAddressField()
+    timestamp = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+    signature = HexadecimalField(min_length=65, max_length=65)
