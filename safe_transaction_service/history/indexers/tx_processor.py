@@ -32,6 +32,7 @@ from safe_transaction_service.account_abstraction.services import (
     get_aa_processor_service,
 )
 from safe_transaction_service.safe_messages import models as safe_message_models
+from safe_transaction_service.utils.ethereum import build_ethereum_client
 
 from ..models import (
     EthereumTx,
@@ -78,7 +79,7 @@ class SafeTxProcessorProvider:
 
             ethereum_client = get_auto_ethereum_client()
             ethereum_tracing_client = (
-                EthereumClient(settings.ETHEREUM_TRACING_NODE_URL)
+                build_ethereum_client(settings.ETHEREUM_TRACING_NODE_URL)
                 if settings.ETHEREUM_TRACING_NODE_URL
                 else None
             )

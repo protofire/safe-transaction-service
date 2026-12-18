@@ -8,9 +8,10 @@ from django.db.models import QuerySet
 from django.db.models.query import EmptyQuerySet
 
 from eth_typing import ChecksumAddress
-from safe_eth.eth import EthereumClient
 from web3.contract.contract import ContractEvent
 from web3.types import EventData, LogReceipt
+
+from safe_transaction_service.utils.ethereum import build_ethereum_client
 
 from ...utils.utils import FixedSizeDict
 from ..models import (
@@ -42,7 +43,7 @@ class Erc20EventsIndexerProvider:
         from django.conf import settings
 
         return Erc20EventsIndexer(
-            EthereumClient(settings.ETHEREUM_NODE_URL),
+            build_ethereum_client(settings.ETHEREUM_NODE_URL),
             eth_erc20_load_addresses_chunk_size=settings.ETH_ERC20_LOAD_ADDRESSES_CHUNK_SIZE,
         )
 

@@ -10,7 +10,6 @@ from eth_abi import decode as decode_abi
 from eth_abi.exceptions import DecodingError
 from eth_typing import ChecksumAddress
 from hexbytes import HexBytes
-from safe_eth.eth import EthereumClient
 from safe_eth.eth.constants import NULL_ADDRESS
 from safe_eth.eth.contracts import (
     get_proxy_factory_V1_3_0_contract,
@@ -23,6 +22,8 @@ from safe_eth.eth.contracts import (
 from safe_eth.util.util import to_0x_hex_str
 from web3.contract.contract import ContractEvent
 from web3.types import EventData, LogReceipt, TxData, TxReceipt
+
+from safe_transaction_service.utils.ethereum import build_ethereum_client
 
 from ..models import (
     EthereumBlock,
@@ -48,7 +49,7 @@ class SafeEventsIndexerProvider:
 
     @classmethod
     def get_new_instance(cls) -> "SafeEventsIndexer":
-        return SafeEventsIndexer(EthereumClient(settings.ETHEREUM_NODE_URL))
+        return SafeEventsIndexer(build_ethereum_client(settings.ETHEREUM_NODE_URL))
 
     @classmethod
     def del_singleton(cls):

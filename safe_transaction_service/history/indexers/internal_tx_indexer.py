@@ -7,7 +7,6 @@ from django.db import transaction
 
 from eth_typing import ChecksumAddress, HexStr
 from hexbytes import HexBytes
-from safe_eth.eth import EthereumClient
 from safe_eth.util.util import to_0x_hex_str
 from web3.types import BlockTrace, FilterTrace
 
@@ -16,6 +15,7 @@ from safe_transaction_service.contracts.tx_decoder import (
     UnexpectedProblemDecoding,
     get_safe_tx_decoder,
 )
+from safe_transaction_service.utils.ethereum import build_ethereum_client
 from safe_transaction_service.utils.utils import chunks
 
 from ..models import (
@@ -47,7 +47,7 @@ class InternalTxIndexerProvider:
             instance_class = InternalTxIndexer
 
         return instance_class(
-            EthereumClient(settings.ETHEREUM_TRACING_NODE_URL),
+            build_ethereum_client(settings.ETHEREUM_TRACING_NODE_URL),
         )
 
     @classmethod
