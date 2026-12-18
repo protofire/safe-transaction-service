@@ -2,7 +2,6 @@ from collections.abc import Sequence
 from functools import cached_property
 from logging import getLogger
 
-from safe_eth.eth import EthereumClient
 from safe_eth.eth.constants import NULL_ADDRESS
 from safe_eth.eth.contracts import (
     get_proxy_factory_V1_1_1_contract,
@@ -12,6 +11,8 @@ from safe_eth.eth.contracts import (
 from safe_eth.util.util import to_0x_hex_str
 from web3.contract.contract import ContractEvent
 from web3.types import EventData, LogReceipt
+
+from safe_transaction_service.utils.ethereum import build_ethereum_client
 
 from ..models import ProxyFactory, SafeContract
 from .events_indexer import EventsIndexer
@@ -30,7 +31,7 @@ class ProxyFactoryIndexerProvider:
     def get_new_instance(cls) -> "ProxyFactoryIndexer":
         from django.conf import settings
 
-        return ProxyFactoryIndexer(EthereumClient(settings.ETHEREUM_NODE_URL))
+        return ProxyFactoryIndexer(build_ethereum_client(settings.ETHEREUM_NODE_URL))
 
     @classmethod
     def del_singleton(cls):

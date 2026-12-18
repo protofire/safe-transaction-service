@@ -596,6 +596,24 @@ ETHEREUM_NODE_URL = env("ETHEREUM_NODE_URL", default=None)
 HIDE_ETHEREUM_RPC = env.bool(
     "HIDE_ETHEREUM_RPC", default=False
 )  # Don't expose the Ethereum RPC URL
+# Max number of calls in a single JSON-RPC batch request. Bigger batches are split in
+# chunks of this size. Some RPC providers reject batches over a limit (e.g. 100 or 10).
+# Same env variable `safe-eth-py` reads for `get_auto_ethereum_client()`, so every
+# client in the service shares the same limit. 500 is the `safe-eth-py` default
+_eth_rpc_batch_request_max_size = env(
+    "ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE", default="500"
+)
+try:
+    ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE = int(_eth_rpc_batch_request_max_size)
+except ValueError:
+    ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE = 0
+if ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE < 1:
+    # `0` would break every batch request and a negative value would make batch
+    # requests silently return no results, so fail fast on startup instead
+    raise ImproperlyConfigured(
+        "ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE must be a positive integer, "
+        f"got {_eth_rpc_batch_request_max_size!r}"
+    )
 
 # Ethereum 4337 Bundler RPC
 # ------------------------------------------------------------------------------

@@ -25,6 +25,7 @@ from safe_transaction_service.utils.abis.delegation_manager import (
     delegation_manager_abi,
 )
 from safe_transaction_service.utils.abis.gelato import gelato_relay_1_balance_v2_abi
+from safe_transaction_service.utils.ethereum import build_ethereum_client
 
 from ..exceptions import (
     CannotGetSafeInfoFromBlockchain,
@@ -74,7 +75,7 @@ class SafeServiceProvider:
 
             ethereum_client = get_auto_ethereum_client()
             ethereum_tracing_client = (
-                EthereumClient(settings.ETHEREUM_TRACING_NODE_URL)
+                build_ethereum_client(settings.ETHEREUM_TRACING_NODE_URL)
                 if settings.ETHEREUM_TRACING_NODE_URL
                 else None
             )
