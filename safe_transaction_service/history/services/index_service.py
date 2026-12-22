@@ -7,6 +7,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Min, Q
 
+import gevent
 from eth_typing import ChecksumAddress, Hash32
 from hexbytes import HexBytes
 from safe_eth.eth import EthereumClient, get_auto_ethereum_client
@@ -113,6 +114,7 @@ class IndexService:
         self.eth_txs_rpc_batch_shrink_on_error = (
             settings.ETH_TXS_RPC_BATCH_SHRINK_ON_ERROR
         )
+        self.eth_txs_rpc_fetch_concurrently = settings.ETH_TXS_RPC_FETCH_CONCURRENTLY
 
     def _fetch_batched(
         self, items: Sequence[Hash32], fetch_fn: Callable[[Sequence[Hash32]], list]
@@ -151,6 +153,7 @@ class IndexService:
                 continue
             results.extend(chunk_results)
             start += len(chunk)
+        # Never grow it back: a concurrent call may have shrunk it further
         self.eth_txs_rpc_batch_size = min(self.eth_txs_rpc_batch_size, batch_size)
         return results
 
@@ -326,13 +329,25 @@ class IndexService:
 
         # Get receipts for hashes not in db. First get the receipts as they guarantee tx is mined and confirmed
         logger.debug("Get tx receipts for hashes not on db")
+        fetched_txs = None
+        if self.eth_txs_rpc_fetch_concurrently:
+            # gevent, like `EventsIndexer`: workers run with `--pool=gevent`
+            jobs = [
+                gevent.spawn(self._fetch_batched, tx_hashes_not_in_db, fetch_fn)
+                for fetch_fn in (
+                    self.ethereum_client.get_transaction_receipts,
+                    self.ethereum_client.get_transactions,
+                )
+            ]
+            gevent.joinall(jobs)
+            fetched_tx_receipts, fetched_txs = [job.get() for job in jobs]
+        else:
+            fetched_tx_receipts = self._fetch_batched(
+                tx_hashes_not_in_db, self.ethereum_client.get_transaction_receipts
+            )
         tx_receipts = []
         for tx_hash, tx_receipt in zip(
-            tx_hashes_not_in_db,
-            self._fetch_batched(
-                tx_hashes_not_in_db, self.ethereum_client.get_transaction_receipts
-            ),
-            strict=False,
+            tx_hashes_not_in_db, fetched_tx_receipts, strict=False
         ):
             tx_receipt = tx_receipt or self.ethereum_client.get_transaction_receipt(
                 tx_hash
@@ -352,9 +367,10 @@ class IndexService:
 
         logger.debug("Got tx receipts. Now getting transactions not on db")
         # Get transactions for hashes not in db
-        fetched_txs = self._fetch_batched(
-            tx_hashes_not_in_db, self.ethereum_client.get_transactions
-        )
+        if fetched_txs is None:
+            fetched_txs = self._fetch_batched(
+                tx_hashes_not_in_db, self.ethereum_client.get_transactions
+            )
         block_hashes = set()
         txs = []
         for tx_hash, tx in zip(tx_hashes_not_in_db, fetched_txs, strict=False):

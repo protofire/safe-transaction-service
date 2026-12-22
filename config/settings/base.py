@@ -693,6 +693,12 @@ ETH_ERC20_LOAD_ADDRESSES_CHUNK_SIZE = env.int(
 ETH_TXS_RPC_BATCH_SHRINK_ON_ERROR = env.bool(
     "ETH_TXS_RPC_BATCH_SHRINK_ON_ERROR", default=False
 )  # Halve a batch of blocks, txs or receipts (`ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE`) the node rejects as too large (too many calls or too large an answer) and retry it. The smaller size is kept until the process restarts
+ETH_TXS_RPC_FETCH_CONCURRENTLY = env.bool(
+    "ETH_TXS_RPC_FETCH_CONCURRENTLY", default=False
+)  # Fetch receipts and txs at the same time instead of one after the other
+ETH_INTERNAL_TXS_PREFILTER_EXISTING = env.bool(
+    "ETH_INTERNAL_TXS_PREFILTER_EXISTING", default=False
+)  # Leave out already stored InternalTxs before a batch insert, so one of them doesn't make the whole batch be inserted one by one. Only for InternalTxs stored by SafeEventsIndexer, not by the tracing InternalTxIndexer
 ETH_EVENTS_IGNORED_INITIATORS: set[ChecksumAddress] = {
     ChecksumAddress(HexAddress(HexStr(address)))
     for address in env.list("ETH_EVENTS_IGNORED_INITIATORS", default=[])

@@ -7,7 +7,7 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.db.models import QuerySet
 from django.db.models.signals import post_save
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 import factory
@@ -711,6 +711,42 @@ class TestInternalTx(TestCase):
         self.assertEqual(i.get_child(0), i_2)
         self.assertIsNone(i.get_child(1))
         self.assertIsNone(i_2.get_child(0))
+
+    def test_store_internal_txs_and_decoded_in_db_with_stored(self):
+        for prefilter in (False, True):
+            with (
+                self.subTest(prefilter=prefilter),
+                override_settings(ETH_INTERNAL_TXS_PREFILTER_EXISTING=prefilter),
+            ):
+                stored = InternalTxDecodedFactory().internal_tx
+                duplicate = InternalTxFactory.build(
+                    ethereum_tx=stored.ethereum_tx, trace_address=stored.trace_address
+                )
+                # `bytes`, as when just built from RPC data
+                duplicate.ethereum_tx_id = HexBytes(stored.ethereum_tx_id)
+                new = InternalTxFactory.build(ethereum_tx=EthereumTxFactory())
+                internal_txs_decoded = [
+                    InternalTxDecodedFactory.build(internal_tx=internal_tx)
+                    for internal_tx in (duplicate, new)
+                ]
+                with self.assertLogs(
+                    "safe_transaction_service.history.models", level="INFO"
+                ) as logs:
+                    self.assertEqual(
+                        InternalTx.objects.store_internal_txs_and_decoded_in_db(
+                            [duplicate, new], internal_txs_decoded
+                        ),
+                        [new],
+                    )
+                self.assertEqual(
+                    "Cannot bulk create" in "\n".join(logs.output), not prefilter
+                )
+                self.assertEqual(
+                    InternalTx.objects.filter(ethereum_tx=stored.ethereum_tx).count(), 1
+                )
+                self.assertTrue(
+                    InternalTxDecoded.objects.filter(internal_tx=new).exists()
+                )
 
 
 class TestInternalTxDecoded(TestCase):
