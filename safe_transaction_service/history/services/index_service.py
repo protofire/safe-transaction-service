@@ -1,16 +1,25 @@
 import logging
+import time
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
+from typing import Any
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Min, Q
 
+import gevent
 from eth_typing import ChecksumAddress, Hash32
 from hexbytes import HexBytes
 from safe_eth.eth import EthereumClient, get_auto_ethereum_client
 from safe_eth.util.util import to_0x_hex_str
 
+from ...utils.rpc_errors import (
+    classify_rpc_error,
+    is_batch_too_large,
+    is_retriable_as_is,
+)
 from ..models import (
     EthereumBlock,
     EthereumTx,
@@ -85,6 +94,8 @@ class IndexServiceProvider:
 
 
 class IndexService:
+    MAX_RETRY_DELAY = 30  # Seconds
+
     def __init__(
         self,
         ethereum_client: EthereumClient,
@@ -105,6 +116,112 @@ class IndexService:
         from ..indexers.tx_processor import SafeTxProcessor, SafeTxProcessorProvider
 
         self.tx_processor: SafeTxProcessor = SafeTxProcessorProvider()
+
+        # The size the indexers' clients split batches into, lowered when a batch is halved
+        self.eth_txs_rpc_batch_size = settings.ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE
+        self.eth_txs_rpc_batch_shrink_on_error = (
+            settings.ETH_TXS_RPC_BATCH_SHRINK_ON_ERROR
+        )
+        self.eth_txs_rpc_fetch_concurrently = settings.ETH_TXS_RPC_FETCH_CONCURRENTLY
+        self.eth_empty_response_retries = max(settings.ETH_EMPTY_RESPONSE_RETRIES, 0)
+        self.eth_empty_response_retry_delay = settings.ETH_EMPTY_RESPONSE_RETRY_DELAY
+
+    def _sleep_before_retry(self, attempt: int) -> None:
+        """
+        No wait before the first retry, then `eth_empty_response_retry_delay`, doubled every time
+        up to `MAX_RETRY_DELAY`
+        """
+        if attempt:
+            time.sleep(
+                min(
+                    self.eth_empty_response_retry_delay * 2 ** (attempt - 1),
+                    self.MAX_RETRY_DELAY,
+                )
+            )
+
+    def _fetch_missing(self, fetch_one: Callable[[Hash32], Any], item: Hash32) -> Any:
+        """
+        Request again one item the node answered `null` for, although it must exist (its hash
+        came from a log or a tx). A load balancer can send every retry to another node
+
+        :param fetch_one: `EthereumClient` method fetching one item, `None` if not found
+        :param item: hash to fetch
+        :return: the item, `None` if still not found after `eth_empty_response_retries`
+        """
+        if not self.eth_empty_response_retries:
+            return fetch_one(item)
+        for attempt in range(self.eth_empty_response_retries):
+            self._sleep_before_retry(attempt)
+            if result := fetch_one(item):
+                logger.warning(
+                    "Node answered null for existing %s, found after %d retries",
+                    to_0x_hex_str(HexBytes(item)),
+                    attempt + 1,
+                )
+                return result
+        logger.warning(
+            "Node answered null for existing %s, still null after %d retries",
+            to_0x_hex_str(HexBytes(item)),
+            self.eth_empty_response_retries,
+        )
+        return None
+
+    def _fetch_batched(
+        self, items: Sequence[Hash32], fetch_fn: Callable[[Sequence[Hash32]], list]
+    ) -> list:
+        """
+        :param items: hashes to fetch
+        :param fetch_fn: batch `EthereumClient` method, e.g. `get_blocks`
+        :return: results in the same order as `items`, requested in batches of
+            `eth_txs_rpc_batch_size`. A batch answered with an empty or malformed body or a rate
+            limit is sent again up to `eth_empty_response_retries` times. With
+            `eth_txs_rpc_batch_shrink_on_error`, a batch the node rejects as too large is halved
+            and retried, and later calls keep the smaller size
+        """
+        batch_size = self.eth_txs_rpc_batch_size
+        if batch_size < 1:
+            return fetch_fn(items)  # Invalid size: the client handles it, as before
+        results = []
+        retries_as_is = 0
+        start = 0
+        while start < len(items):
+            chunk = items[start : start + batch_size]
+            try:
+                chunk_results = fetch_fn(chunk)
+            except ValueError as e:
+                if is_retriable_as_is(e):
+                    if retries_as_is >= self.eth_empty_response_retries:
+                        raise
+                    self._sleep_before_retry(retries_as_is)
+                    retries_as_is += 1
+                    logger.warning(
+                        "Batch request of %d items failed (%s, %s), sending it again",
+                        len(chunk),
+                        type(e).__name__,
+                        classify_rpc_error(e)[0].value,
+                    )
+                    continue
+                if (
+                    not self.eth_txs_rpc_batch_shrink_on_error
+                    or batch_size <= 1
+                    or not is_batch_too_large(e)
+                ):
+                    raise
+                batch_size //= 2
+                logger.warning(
+                    "Batch request of %d items rejected as too large (%s), retrying with "
+                    "batches of %d",
+                    len(chunk),
+                    type(e).__name__,
+                    batch_size,
+                )
+                continue
+            results.extend(chunk_results)
+            start += len(chunk)
+            retries_as_is = 0
+        # Never grow it back: a concurrent call may have shrunk it further
+        self.eth_txs_rpc_batch_size = min(self.eth_txs_rpc_batch_size, batch_size)
+        return results
 
     def get_erc20_721_current_indexing_block_number(self) -> int:
         return IndexingStatusDb.objects.get_erc20_721_indexing_status().block_number
@@ -218,7 +335,12 @@ class IndexService:
         self, block_hashes: set[Hash32]
     ) -> tuple[int, dict[Hash32, EthereumBlock]]:
         block_hashes = list(block_hashes)  # Iterate in a defined order
-        blocks = self.ethereum_client.get_blocks(block_hashes)
+        blocks = self._fetch_batched(block_hashes, self.ethereum_client.get_blocks)
+        if self.eth_empty_response_retries:
+            blocks = [
+                block or self._fetch_missing(self.ethereum_client.get_block, block_hash)
+                for block_hash, block in zip(block_hashes, blocks, strict=False)
+            ]
 
         # Validate blocks from RPC
         for block_hash, block in zip(block_hashes, blocks, strict=False):
@@ -278,14 +400,28 @@ class IndexService:
 
         # Get receipts for hashes not in db. First get the receipts as they guarantee tx is mined and confirmed
         logger.debug("Get tx receipts for hashes not on db")
+        fetched_txs = None
+        if self.eth_txs_rpc_fetch_concurrently:
+            # gevent, like `EventsIndexer`: workers run with `--pool=gevent`
+            jobs = [
+                gevent.spawn(self._fetch_batched, tx_hashes_not_in_db, fetch_fn)
+                for fetch_fn in (
+                    self.ethereum_client.get_transaction_receipts,
+                    self.ethereum_client.get_transactions,
+                )
+            ]
+            gevent.joinall(jobs)
+            fetched_tx_receipts, fetched_txs = [job.get() for job in jobs]
+        else:
+            fetched_tx_receipts = self._fetch_batched(
+                tx_hashes_not_in_db, self.ethereum_client.get_transaction_receipts
+            )
         tx_receipts = []
         for tx_hash, tx_receipt in zip(
-            tx_hashes_not_in_db,
-            self.ethereum_client.get_transaction_receipts(tx_hashes_not_in_db),
-            strict=False,
+            tx_hashes_not_in_db, fetched_tx_receipts, strict=False
         ):
-            tx_receipt = tx_receipt or self.ethereum_client.get_transaction_receipt(
-                tx_hash
+            tx_receipt = tx_receipt or self._fetch_missing(
+                self.ethereum_client.get_transaction_receipt, tx_hash
             )  # Retry fetching if failed
             if not tx_receipt:
                 raise TransactionNotFoundException(
@@ -302,12 +438,15 @@ class IndexService:
 
         logger.debug("Got tx receipts. Now getting transactions not on db")
         # Get transactions for hashes not in db
-        fetched_txs = self.ethereum_client.get_transactions(tx_hashes_not_in_db)
+        if fetched_txs is None:
+            fetched_txs = self._fetch_batched(
+                tx_hashes_not_in_db, self.ethereum_client.get_transactions
+            )
         block_hashes = set()
         txs = []
         for tx_hash, tx in zip(tx_hashes_not_in_db, fetched_txs, strict=False):
-            tx = tx or self.ethereum_client.get_transaction(
-                tx_hash
+            tx = tx or self._fetch_missing(
+                self.ethereum_client.get_transaction, tx_hash
             )  # Retry fetching if failed
             if not tx:
                 raise TransactionNotFoundException(

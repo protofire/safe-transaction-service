@@ -8,6 +8,7 @@ from django.db.models import QuerySet
 from django.db.models.query import EmptyQuerySet
 
 from eth_typing import ChecksumAddress
+from safe_eth.eth.typing import LogReceiptDecoded
 from web3.contract.contract import ContractEvent
 from web3.types import EventData, LogReceipt
 
@@ -111,11 +112,16 @@ class Erc20EventsIndexer(EventsIndexer):
         )
 
         with self.auto_adjust_block_limit(from_block_number, to_block_number):
-            transfer_events = self.ethereum_client.erc20.get_total_transfer_history(
-                parameter_addresses,
-                from_block=from_block_number,
-                to_block=to_block_number,
-            )
+            if self.get_logs_check_node_head:
+                transfer_events = self._get_total_transfer_history_checked(
+                    parameter_addresses, from_block_number, to_block_number
+                )
+            else:
+                transfer_events = self.ethereum_client.erc20.get_total_transfer_history(
+                    parameter_addresses,
+                    from_block=from_block_number,
+                    to_block=to_block_number,
+                )
 
         if parameter_addresses:
             return [
@@ -136,6 +142,24 @@ class Erc20EventsIndexer(EventsIndexer):
                 or transfer_event["args"]["from"] in addresses
             )
         ]
+
+    def _get_total_transfer_history_checked(
+        self,
+        addresses: set[ChecksumAddress] | None,
+        from_block_number: int,
+        to_block_number: int,
+    ) -> list[LogReceiptDecoded]:
+        """
+        `Erc20Manager.get_total_transfer_history`, with its `eth_getLogs` queries sent together
+        through `_get_logs`, so the answer is rejected if that node is behind the range
+        """
+        erc20 = self.ethereum_client.erc20
+        all_topics, parameters = erc20._build_transfer_history_filters(
+            addresses, from_block_number, to_block_number, None
+        )
+        return erc20._decode_and_sort_transfer_events(
+            self._get_logs([{**parameters, "topics": topics} for topics in all_topics])
+        )
 
     def _process_decoded_element(self, decoded_element: EventData) -> None:
         """

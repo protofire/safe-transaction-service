@@ -15,12 +15,20 @@ from gevent import pool
 from hexbytes import HexBytes
 from safe_eth.util.util import to_0x_hex_str
 from web3.contract.contract import ContractEvent
-from web3.exceptions import LogTopicError
+from web3.exceptions import BadResponseFormat, LogTopicError
 from web3.types import EventData, FilterParams, LogReceipt
 
+from safe_transaction_service.utils.rpc_errors import (
+    classify_rpc_error,
+    is_batch_rejected,
+)
 from safe_transaction_service.utils.utils import chunks
 
-from .ethereum_indexer import EthereumIndexer, FindRelevantElementsException
+from .ethereum_indexer import (
+    EthereumIndexer,
+    FindRelevantElementsException,
+    NodeBehindException,
+)
 
 logger = getLogger(__name__)
 
@@ -35,6 +43,9 @@ class EventsIndexer(EthereumIndexer):
     # https://docs.nodereal.io/nodereal/meganode/api-docs/bnb-smart-chain-api/eth_getlogs-bsc
     # https://docs.infura.io/infura/networks/ethereum/json-rpc-methods/eth_getlogs#limitations
     IGNORE_ADDRESSES_ON_LOG_FILTER: bool = False
+
+    # Batches rejected in a row while plain calls work, before the node-head check is turned off
+    MAX_BATCH_FAILURES = 3
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault(
@@ -55,8 +66,71 @@ class EventsIndexer(EthereumIndexer):
 
         # Number of concurrent requests to `getLogs`
         self.get_logs_concurrency = settings.ETH_EVENTS_GET_LOGS_CONCURRENCY
+        self.get_logs_check_node_head = settings.ETH_EVENTS_GET_LOGS_CHECK_NODE_HEAD
+        self.consecutive_batch_failures = 0
 
         super().__init__(*args, **kwargs)
+
+    def _get_logs(
+        self, parameters_list: Sequence[FilterParams]
+    ) -> list[list[LogReceipt]]:
+        """
+        :param parameters_list: `eth_getLogs` queries
+        :return: logs for every query, in the same order
+        :raises NodeBehindException: with `get_logs_check_node_head`, if the node that answered
+            has not reached the queried `toBlock` yet
+        """
+        w3 = self.ethereum_client.slow_w3
+        if not self.get_logs_check_node_head:
+            return [w3.eth.get_logs(parameters) for parameters in parameters_list]
+
+        # A batch goes to one node, so the head and the logs come from the same node
+        rejection = None
+        try:
+            with w3.batch_requests() as batch:
+                batch.add(w3.eth.block_number)
+                for parameters in parameters_list:
+                    batch.add(w3.eth.get_logs(parameters))
+                node_head, *results = batch.execute()
+        except Exception as e:
+            if not is_batch_rejected(e):
+                raise
+            rejection = e
+        if rejection:
+            return self._get_logs_after_batch_rejection(parameters_list, rejection)
+        self.consecutive_batch_failures = 0
+        to_block = max(parameters["toBlock"] for parameters in parameters_list)
+        if node_head < to_block:
+            raise NodeBehindException(node_head, to_block)
+        return results
+
+    def _get_logs_after_batch_rejection(
+        self, parameters_list: Sequence[FilterParams], error: Exception
+    ) -> list[list[LogReceipt]]:
+        """
+        Send the queries one by one after the node rejected them as a batch. If they fail too,
+        theirs is the real error. If they work, the node may not support batches: after
+        `MAX_BATCH_FAILURES` in a row, the node-head check is turned off for this indexer
+        """
+        w3 = self.ethereum_client.slow_w3
+        results = [w3.eth.get_logs(parameters) for parameters in parameters_list]
+        self.consecutive_batch_failures += 1
+        logger.warning(
+            "%s: eth_getLogs batch rejected (%s, %s) but plain calls worked (%d/%d in a row)",
+            self.__class__.__name__,
+            type(error).__name__,
+            classify_rpc_error(error)[0].value,
+            self.consecutive_batch_failures,
+            self.MAX_BATCH_FAILURES,
+        )
+        if self.consecutive_batch_failures >= self.MAX_BATCH_FAILURES:
+            self.get_logs_check_node_head = False
+            logger.error(
+                "%s: node does not seem to support JSON-RPC batches, eth_getLogs node-head "
+                "check disabled for this process",
+                self.__class__.__name__,
+            )
+        return results
 
     @property
     @abstractmethod
@@ -116,9 +190,8 @@ class EventsIndexer(EthereumIndexer):
 
             gevent_pool = pool.Pool(self.get_logs_concurrency)
             jobs = [
-                gevent_pool.spawn(
-                    self.ethereum_client.slow_w3.eth.get_logs, single_parameters
-                )
+                # Every chunk is checked on its own: another node may answer it
+                gevent_pool.spawn(lambda p: self._get_logs([p])[0], single_parameters)
                 for single_parameters in multiple_parameters
             ]
 
@@ -129,7 +202,7 @@ class EventsIndexer(EthereumIndexer):
             return [log_receipt for job in jobs for log_receipt in job.get()]
         else:
             with self.auto_adjust_block_limit(from_block_number, to_block_number):
-                return self.ethereum_client.slow_w3.eth.get_logs(parameters)
+                return self._get_logs([parameters])[0]
 
     def _find_elements_using_topics(
         self,
@@ -151,6 +224,14 @@ class EventsIndexer(EthereumIndexer):
         except OSError as e:
             raise FindRelevantElementsException(
                 f"Request error retrieving events "
+                f"from-block={from_block_number} to-block={to_block_number}"
+            ) from e
+        except BadResponseFormat as e:
+            if not self.classify_rpc_errors:
+                raise
+            # Empty or malformed answer, counted with the errors keeping the window
+            raise FindRelevantElementsException(
+                f"Bad response retrieving events "
                 f"from-block={from_block_number} to-block={to_block_number}"
             ) from e
         except ValueError as e:

@@ -3,11 +3,13 @@ from unittest.mock import PropertyMock
 
 from django.test import TestCase
 
+import gevent
 from eth_account import Account
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from safe_eth.eth import EthereumClient
 from safe_eth.eth.tests.ethereum_test_case import EthereumTestCaseMixin
 from safe_eth.eth.utils import fast_keccak_text
+from safe_eth.util.util import to_0x_hex_str
 
 from ..models import (
     EthereumTx,
@@ -95,6 +97,44 @@ class TestIndexService(EthereumTestCaseMixin, TestCase):
         # Uses database
         index_service.txs_create_or_update_from_tx_hashes([tx_hash])
         ethereum_tx.delete()
+
+    def test_create_or_update_from_tx_hashes_fetch_concurrently(self):
+        index_service: IndexService = self.index_service
+        value = 7
+        tx_hashes = [self.send_ether(Account.create().address, value) for _ in range(2)]
+        with (
+            mock.patch.object(index_service, "eth_txs_rpc_fetch_concurrently", True),
+            mock.patch.object(gevent, "spawn", wraps=gevent.spawn) as spawn_mock,
+        ):
+            ethereum_txs = index_service.txs_create_or_update_from_tx_hashes(tx_hashes)
+        self.assertEqual(spawn_mock.call_count, 2)  # Receipts and txs
+        self.assertEqual(
+            [ethereum_tx.tx_hash for ethereum_tx in ethereum_txs],
+            [to_0x_hex_str(tx_hash) for tx_hash in tx_hashes],
+        )
+        for ethereum_tx in ethereum_txs:
+            self.assertEqual(ethereum_tx.value, value)
+            self.assertIsNotNone(ethereum_tx.block)
+
+    def test_create_or_update_from_tx_hashes_fetch_concurrently_error(self):
+        index_service: IndexService = self.index_service
+        tx_hashes = [fast_keccak_text(f"missing-{i}") for i in range(2)]
+        ethereum_client = index_service.ethereum_client
+        with (
+            mock.patch.object(index_service, "eth_txs_rpc_fetch_concurrently", True),
+            mock.patch.object(
+                ethereum_client,
+                "get_transaction_receipts",
+                side_effect=ValueError("Batch request error"),
+            ),
+            mock.patch.object(
+                ethereum_client, "get_transactions", return_value=[None, None]
+            ) as get_transactions_mock,
+        ):
+            with self.assertRaisesMessage(ValueError, "Batch request error"):
+                index_service.txs_create_or_update_from_tx_hashes(tx_hashes)
+        get_transactions_mock.assert_called_once_with(tx_hashes)
+        self.assertFalse(EthereumTx.objects.filter(tx_hash__in=tx_hashes).exists())
 
     @mock.patch.object(
         EthereumClient, "current_block_number", new_callable=PropertyMock

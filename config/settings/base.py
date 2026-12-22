@@ -675,6 +675,18 @@ ETH_EVENTS_BLOCKS_TO_REINDEX_AGAIN = env.int(
 ETH_EVENTS_GET_LOGS_CONCURRENCY = env.int(
     "ETH_EVENTS_GET_LOGS_CONCURRENCY", default=20
 )  # Number of concurrent requests to `getLogs`
+ETH_EVENTS_GET_LOGS_CHECK_NODE_HEAD = env.bool(
+    "ETH_EVENTS_GET_LOGS_CHECK_NODE_HEAD", default=False
+)  # Reject `eth_getLogs` answers from a node behind the queried range: such a node answers `[]`
+ETH_EMPTY_RESPONSE_RETRIES = env.int(
+    "ETH_EMPTY_RESPONSE_RETRIES", default=0
+)  # Retries for a `null` tx/receipt/block that must exist and for empty, malformed or rate limited batches. `0` keeps today's behaviour
+ETH_EMPTY_RESPONSE_RETRY_DELAY = env.float(
+    "ETH_EMPTY_RESPONSE_RETRY_DELAY", default=0.5
+)  # Seconds before the second of `ETH_EMPTY_RESPONSE_RETRIES`, doubled for every further one up to 30. The first is immediate
+ETH_INDEXER_CLASSIFY_RPC_ERRORS = env.bool(
+    "ETH_INDEXER_CLASSIFY_RPC_ERRORS", default=False
+)  # On a node error, adapt the block window to the error (node's range cap, keep it when rate limited, else halve) instead of resetting it to 1 block
 ETH_EVENTS_QUERY_CHUNK_SIZE = env.int(
     "ETH_EVENTS_QUERY_CHUNK_SIZE", default=1_000
 )  # Number of addresses to use as `getLogs` parameter. `0 == no limit`. By testing `1_000` looks like a good default
@@ -690,6 +702,15 @@ ETH_REORG_BLOCKS = env.int(
 ETH_ERC20_LOAD_ADDRESSES_CHUNK_SIZE = env.int(
     "ETH_ERC20_LOAD_ADDRESSES_CHUNK_SIZE", default=500_000
 )  # Load Safe addresses for the ERC20 indexer with a database iterator with the defined `chunk_size`
+ETH_TXS_RPC_BATCH_SHRINK_ON_ERROR = env.bool(
+    "ETH_TXS_RPC_BATCH_SHRINK_ON_ERROR", default=False
+)  # Halve a batch of blocks, txs or receipts (`ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE`) the node rejects as too large (too many calls or too large an answer) and retry it. The smaller size is kept until the process restarts
+ETH_TXS_RPC_FETCH_CONCURRENTLY = env.bool(
+    "ETH_TXS_RPC_FETCH_CONCURRENTLY", default=False
+)  # Fetch receipts and txs at the same time instead of one after the other
+ETH_INTERNAL_TXS_PREFILTER_EXISTING = env.bool(
+    "ETH_INTERNAL_TXS_PREFILTER_EXISTING", default=False
+)  # Leave out already stored InternalTxs before a batch insert, so one of them doesn't make the whole batch be inserted one by one. Only for InternalTxs stored by SafeEventsIndexer, not by the tracing InternalTxIndexer
 ETH_EVENTS_IGNORED_INITIATORS: set[ChecksumAddress] = {
     ChecksumAddress(HexAddress(HexStr(address)))
     for address in env.list("ETH_EVENTS_IGNORED_INITIATORS", default=[])
