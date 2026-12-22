@@ -1,9 +1,9 @@
-# Parallel indexing from scratch (prototype)
+# Parallel indexing (prototype)
 
-Scripts that index a block range of a network from scratch with N worker processes, using
-the service's own indexer code, and check the result table by table against a run of the
-unmodified service. Every parallel run tested so far produced the same 13 tables as the
-unmodified service.
+Scripts that index a block range of a network with N worker processes, from scratch or
+continuing an indexed database, using the service's own indexer code, and check the result
+table by table against a run of the unmodified service. Every parallel run tested so far
+produced the same 13 tables as the unmodified service.
 
 This is test tooling, not a service feature: no Celery, no beat, one database per run.
 
@@ -36,9 +36,10 @@ and index up to the chain head.
 
 | File | What it does |
 |---|---|
-| `run_parallel.sh` | Full parallel run: fresh database, N discovery workers, optional N ERC20 and consolidation workers, then the regular phases |
+| `run_parallel.sh` | Full parallel run: fresh or continued database, N discovery workers, optional N ERC20 and consolidation workers, then the regular phases |
 | `run_sequential.sh` | The same range with one process, phase after phase: the reference run of a parity check |
 | `prepare_db.sh` | Drops and creates the run's database, flushes its Redis DB, `migrate`, `setup_service`, all positions at the range start |
+| `positions.py` | Where each indexer of a database is and whether its schema matches the code, to continue it (`run_parallel.sh` with `<from>` = `db`) |
 | `window_worker.py` | Work-stealing worker for discovery (`--indexer safe_events`) or ERC20 (`--indexer erc20`) |
 | `consolidation_worker.py` | Work-stealing per-Safe consolidation |
 | `phases.py` | Sequential phases with the service's own tasks: discovery, advance, erc20_advance, erc20, consolidation |
@@ -107,7 +108,33 @@ WORKER_ARGS=--split-tail PARALLEL_CONSOLIDATION=1 OVERLAP_CONSOLIDATION=1 \
   REDIS_URL of the run> --queue-key queue:<safe_events|erc20>:<db name>`, start that
   phase's workers with the arguments `run_parallel.sh` uses, then run the phases still to
   do: `phases.py --from-block <from> --to-block <to> --phases advance,erc20,consolidation`
-  (`advance,erc20_advance,erc20,consolidation` after ERC20 workers).
+  (`advance,erc20_advance,erc20,consolidation` after ERC20 workers). Or restart the run on
+  the same database with `<from>` = `db` (below): each indexer resumes from its position
+  and windows already stored are done again.
+
+## Continuing an indexed database
+
+`<from>` = `db` continues a database that is already indexed up to some point, for example
+a restored copy, instead of recreating it:
+
+```
+CONTINUE_DATABASE=sts_goat_copy WORKER_ARGS=--split-tail \
+PARALLEL_CONSOLIDATION=1 OVERLAP_CONSOLIDATION=1 \
+  scripts/parallel_indexing/run_parallel.sh goat_copy.env db 16900000 3 logs/goat --parallel-erc20
+```
+
+- Nothing is dropped or flushed and `setup_service` does not run (it would add missing
+  master copies at their deployment block). The schema must already match the code:
+  `positions.py` refuses missing migrations and applied ones the code does not know.
+- Task locks in the run's Redis DB are deleted, as in a fresh run. The confirmation message
+  shows the PostgreSQL host and database and the Redis host and DB.
+- Each indexer starts from its own position: discovery from the lowest L2 master copy,
+  ERC20 from its `IndexingStatus`, which can be far behind. An indexer already past `<to>`
+  gets no workers, so `<to>` = the Safe events position - 1 only catches ERC20 up.
+  ERC20 workers still start after discovery.
+- Safes already waiting for consolidation are processed together with the new ones.
+- All positions are read at start; if anything else moves them during the run, it stops
+  before moving them itself. Still, no service may use the database.
 
 ## Parity check
 

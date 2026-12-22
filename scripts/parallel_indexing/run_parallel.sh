@@ -1,7 +1,11 @@
 #!/bin/bash
-# Index [from, to] from scratch with N work-stealing workers, then run the regular
-# ERC20 and consolidation phases. Recreates the database first (prepare_db.sh).
+# Index [from, to] with N work-stealing workers, then run the regular ERC20 and
+# consolidation phases. Recreates the database first (prepare_db.sh), unless <from> = db.
 # usage: DROP_DATABASE=<db name> run_parallel.sh <env-file> <from> <to> <workers> <log-prefix> [mode]
+#        CONTINUE_DATABASE=<db name> run_parallel.sh <env-file> db <to> <workers> <log-prefix> [mode]
+#   <from> = db: continue an indexed database (a copy no service uses) instead of recreating
+#     it: each indexer starts from its own position (positions.py), nothing is dropped or
+#     flushed, no setup_service, and the schema must already match the code.
 #   mode:
 #     (none)            ERC20 runs as the regular sequential task (to the live chain head)
 #     --discovery-only  stop after SafeEvents discovery
@@ -20,11 +24,11 @@
 #     STS_CODE_DIR           service checkout to run (default: this repository)
 #     PYTHON                 interpreter with the service's requirements (default: python)
 set -euo pipefail
-if [ $# -lt 5 ] || [ $# -gt 6 ] || [[ ! "$2 $3 $4" =~ ^[0-9]+\ [0-9]+\ [1-9][0-9]*$ ]]; then
-  sed -n '2,4p' "$0" >&2
+if [ $# -lt 5 ] || [ $# -gt 6 ] || [[ ! "$2 $3 $4" =~ ^([0-9]+|db)\ [0-9]+\ [1-9][0-9]*$ ]]; then
+  sed -n '2,8p' "$0" >&2
   exit 2
 fi
-if [ "$2" -gt "$3" ]; then
+if [ "$2" != db ] && [ "$2" -gt "$3" ]; then
   echo "<from> $2 is after <to> $3" >&2
   exit 2
 fi
@@ -53,6 +57,7 @@ set -a
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 set +a
+: "${REDIS_URL:?must be set: the run deletes task locks in its Redis DB}"
 QUEUE_WINDOW_BLOCKS=${QUEUE_WINDOW_BLOCKS:-${ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX:-0}}
 if [ "$QUEUE_WINDOW_BLOCKS" -lt 1 ]; then
   echo "set QUEUE_WINDOW_BLOCKS or ETH_EVENTS_BLOCK_PROCESS_LIMIT_MAX (blocks per eth_getLogs call)" >&2
@@ -60,12 +65,34 @@ if [ "$QUEUE_WINDOW_BLOCKS" -lt 1 ]; then
 fi
 CODE_DIR=$(realpath "${STS_CODE_DIR:-$SCRIPTS_DIR/../..}")
 export STS_CODE_DIR=$CODE_DIR
-"$SCRIPTS_DIR"/prepare_db.sh "$ENV_FILE" "$FROM_BLOCK"
 mkdir -p "$(dirname "$PREFIX")"
 cd "$CODE_DIR" # Celery puts the working directory first on sys.path
 export PYTHONPATH=$CODE_DIR
-DB_NAME=$("$PYTHON" -c 'import os, environ; print(environ.Env.db_url_config(os.environ["DATABASE_URL"])["NAME"])')
+# The database name, then where the run writes, without credentials
+DESCRIPTION=$("$PYTHON" "$SCRIPTS_DIR"/describe_target.py)
+DB_NAME=${DESCRIPTION%%$'\n'*}
+TARGETS=${DESCRIPTION#*$'\n'}
 QUEUE_REDIS=${QUEUE_REDIS_URL:-$REDIS_URL}
+POSITIONS_FILE=${PREFIX}_positions.txt
+if [ "$FROM_BLOCK" = db ]; then
+  if [ "${CONTINUE_DATABASE:-}" != "$DB_NAME" ]; then
+    echo "This indexes into the database from its positions, moves them past $TO_BLOCK and" >&2
+    echo "deletes the task locks in the Redis DB: $TARGETS." >&2
+    echo "Use a copy no service uses. Set CONTINUE_DATABASE=$DB_NAME to confirm." >&2
+    exit 2
+  fi
+  if ! output=$("$PYTHON" "$SCRIPTS_DIR"/positions.py 2>&1); then
+    echo "$output" >&2
+    echo "$DB_NAME cannot be continued with $CODE_DIR" >&2
+    exit 2
+  fi
+  eval "$(grep -E '^[A-Z0-9_]+=[0-9]+$' <<< "$output")"
+  "$PYTHON" "$SCRIPTS_DIR"/positions.py --snapshot > "$POSITIONS_FILE"
+  echo "$DB_NAME (code: $CODE_DIR): Safe events from ${SAFE_EVENTS_FROM:?}, ERC20 from ${ERC20_FROM:?}, ${PENDING_SAFES:?} Safe(s) pending consolidation"
+else
+  "$SCRIPTS_DIR"/prepare_db.sh "$ENV_FILE" "$FROM_BLOCK"
+  SAFE_EVENTS_FROM=$FROM_BLOCK ERC20_FROM=$FROM_BLOCK
+fi
 
 elapsed() {
   awk "BEGIN {printf \"%.1f\", $(date +%s.%N) - $1}"
@@ -98,13 +125,17 @@ wait_children() {
   done
 }
 
-# run_workers <indexer> <label>: queue [FROM, TO], run WORKERS workers until it drains
+# run_workers <indexer> <label> <from>: queue [from, TO], run WORKERS workers until it drains
 run_workers() {
-  local indexer=$1 label=$2
+  local indexer=$1 label=$2 from=$3
   local queue_key="queue:$indexer:$DB_NAME"
   local t0 pids=() failed=0 i
+  if [ "$from" -gt "$TO_BLOCK" ]; then
+    echo "$indexer already at $from, past $TO_BLOCK: no workers"
+    return
+  fi
   "$PYTHON" "$SCRIPTS_DIR"/queue_tool.py populate --queue-key "$queue_key" \
-    --redis-url "$QUEUE_REDIS" --from-block "$FROM_BLOCK" --to-block "$TO_BLOCK" \
+    --redis-url "$QUEUE_REDIS" --from-block "$from" --to-block "$TO_BLOCK" \
     --window "$QUEUE_WINDOW_BLOCKS"
   t0=$(date +%s.%N)
   for i in $(seq 1 "$WORKERS"); do
@@ -152,14 +183,27 @@ run_consolidation() {
   fi
 }
 
-# phases <phases>: the sequential phases after the workers
-phases() {
-  # shellcheck disable=SC2086  # PHASES_ARGS is a list of arguments
-  "$PYTHON" -u "$SCRIPTS_DIR"/phases.py --from-block "$FROM_BLOCK" --to-block "$TO_BLOCK" \
-    --phases "$1" ${PHASES_ARGS:-}
+# check_positions: on a continued database only this run may move positions
+check_positions() {
+  if [ "$FROM_BLOCK" = db ] && ! "$PYTHON" "$SCRIPTS_DIR"/positions.py --snapshot | diff "$POSITIONS_FILE" -; then
+    echo "POSITIONS MOVED DURING THE RUN: something else indexes $DB_NAME - stopping"
+    exit 1
+  fi
 }
 
-run_workers safe_events discovery
+# phases <phases>: the sequential phases after the workers
+phases() {
+  check_positions
+  # shellcheck disable=SC2086  # PHASES_ARGS is a list of arguments
+  "$PYTHON" -u "$SCRIPTS_DIR"/phases.py --from-block "$SAFE_EVENTS_FROM" --to-block "$TO_BLOCK" \
+    --erc20-from-block "$ERC20_FROM" --phases "$1" ${PHASES_ARGS:-}
+  # The phases move positions themselves
+  [ "$FROM_BLOCK" != db ] || "$PYTHON" "$SCRIPTS_DIR"/positions.py --snapshot > "$POSITIONS_FILE"
+}
+
+run_workers safe_events discovery "$SAFE_EVENTS_FROM"
+# Before ERC20 and consolidation workers start writing
+check_positions
 
 POST_PHASES=advance,erc20,consolidation
 CONSOLIDATED=0
@@ -172,7 +216,7 @@ elif [ "$MODE" = --parallel-erc20 ]; then
   if [ "${OVERLAP_CONSOLIDATION:-}" = 1 ] && [ "${PARALLEL_CONSOLIDATION:-}" = 1 ]; then
     (
       set_traps
-      run_workers erc20 erc20
+      run_workers erc20 erc20 "$ERC20_FROM"
     ) > "${PREFIX}_erc20_phase.txt" 2>&1 &
     erc20_phase=$!
     CHILD_PIDS+=("$erc20_phase")
@@ -184,7 +228,7 @@ elif [ "$MODE" = --parallel-erc20 ]; then
     cat "${PREFIX}_erc20_phase.txt"
     CONSOLIDATED=1
   else
-    run_workers erc20 erc20
+    run_workers erc20 erc20 "$ERC20_FROM"
   fi
 fi
 

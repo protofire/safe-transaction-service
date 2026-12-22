@@ -5,7 +5,8 @@ Phases, in this order (--phases picks a subset):
   discovery      one worker over [--from-block, --to-block], same code as window_worker.py
   advance        move SafeMasterCopy/ProxyFactory positions past --to-block (not the ERC20
                  IndexingStatus: ERC20 indexing must start at the range start)
-  erc20_advance  move the ERC20 IndexingStatus past --to-block, after ERC20 workers did the range
+  erc20_advance  move the ERC20 IndexingStatus past --to-block, after ERC20 workers did
+                 [--erc20-from-block, --to-block]
   erc20          the regular index_erc20_events_task until it passes --to-block (it runs to
                  the live chain head unless --erc20-bounded)
   consolidation  the regular processing tasks until nothing is pending. Per Safe, as the
@@ -146,6 +147,11 @@ def main():
     )
     parser.add_argument("--from-block", type=int, required=True)
     parser.add_argument("--to-block", type=int, required=True)
+    parser.add_argument(
+        "--erc20-from-block",
+        type=int,
+        help="start of the ERC20 workers' range, if not --from-block (continued database)",
+    )
     parser.add_argument("--phases", default=",".join(DEFAULT_PHASES))
     parser.add_argument("--max-retries", type=int, default=15)
     parser.add_argument("--retry-delay", type=float, default=5.0)
@@ -198,14 +204,22 @@ def main():
         log(f"advanced {n1} SafeMasterCopy + {n2} ProxyFactory to {next_block:,}")
 
     if "erc20_advance" in phases:
-        # Only forward from the range start, never backwards
-        if not IndexingStatus.objects.set_erc20_721_indexing_status(
-            args.to_block + 1, from_block_number=args.from_block
+        erc20_from = (
+            args.from_block if args.erc20_from_block is None else args.erc20_from_block
+        )
+        position = IndexingStatus.objects.get_erc20_721_indexing_status().block_number
+        if position > args.to_block:
+            log(f"ERC20 IndexingStatus already at {position:,}, not moving it back")
+        elif not IndexingStatus.objects.set_erc20_721_indexing_status(
+            args.to_block + 1,
+            from_block_number=erc20_from,  # Only forward from the range start
         ):
             raise SystemExit(
-                "ERC20 IndexingStatus is before --from-block, not advancing it"
+                f"ERC20 IndexingStatus {position:,} is before {erc20_from:,}, "
+                "not advancing it"
             )
-        log(f"advanced ERC20 IndexingStatus to {args.to_block + 1:,}")
+        else:
+            log(f"advanced ERC20 IndexingStatus to {args.to_block + 1:,}")
 
     if "erc20" in phases:
         t = time.time()
