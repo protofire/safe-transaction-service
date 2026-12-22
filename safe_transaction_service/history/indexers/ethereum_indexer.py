@@ -14,7 +14,7 @@ from requests import Timeout
 from safe_eth.eth import EthereumClient
 from web3.exceptions import Web3RPCError
 
-from ...utils.rpc_errors import RpcErrorKind, classify_rpc_error
+from ...utils.rpc_errors import RpcErrorKind, UntrustedResponseError, classify_rpc_error
 from ..services import IndexingException, IndexService, IndexServiceProvider
 from .element_already_processed_checker import ElementAlreadyProcessedChecker
 
@@ -23,6 +23,20 @@ logger = getLogger(__name__)
 
 class FindRelevantElementsException(IndexingException):
     pass
+
+
+class NodeBehindException(FindRelevantElementsException, UntrustedResponseError):
+    """
+    The node that answered has not reached the queried range yet, its result is incomplete
+    """
+
+    def __init__(self, node_head: int, to_block: int):
+        super().__init__(node_head, to_block)  # As `args`, so it can be pickled
+        self.node_head = node_head
+        self.to_block = to_block
+
+    def __str__(self):
+        return f"Node head {self.node_head} is behind to-block {self.to_block}"
 
 
 class EthereumIndexer(ABC):
@@ -490,12 +504,34 @@ class EthereumIndexer(ABC):
         updated = to_block_number == (current_block_number - self.confirmations)
 
         try:
-            elements = self.find_relevant_elements(
-                addresses,
-                from_block_number,
-                to_block_number,
-                current_block_number=current_block_number,
-            )
+            node_behind = None
+            try:
+                elements = self.find_relevant_elements(
+                    addresses,
+                    from_block_number,
+                    to_block_number,
+                    current_block_number=current_block_number,
+                )
+            except NodeBehindException as e:
+                node_behind = e
+            if node_behind:
+                # `from_block_number` can include blocks indexed again, compare with the position
+                if node_behind.node_head < self.get_from_block_number(addresses):
+                    raise node_behind
+                # Index what that node has, and move the position only that far
+                logger.warning(
+                    "%s: node behind (head %d < to-block %d), indexing up to its head",
+                    self.__class__.__name__,
+                    node_behind.node_head,
+                    to_block_number,
+                )
+                to_block_number, updated = node_behind.node_head, False
+                elements = self.find_relevant_elements(
+                    addresses,
+                    from_block_number,
+                    to_block_number,
+                    current_block_number=current_block_number,
+                )
             processed_elements = self.process_elements(elements)
         except (
             FindRelevantElementsException,

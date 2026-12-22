@@ -4,7 +4,7 @@ from unittest import TestCase, mock
 from requests import HTTPError, Response, Timeout
 from web3.exceptions import BadResponseFormat
 
-from ...utils.rpc_errors import RpcErrorKind, classify_rpc_error
+from ...utils.rpc_errors import RpcErrorKind, UntrustedResponseError, classify_rpc_error
 from ..indexers.ethereum_indexer import FindRelevantElementsException
 from ..indexers.safe_events_indexer import SafeEventsIndexer
 
@@ -83,6 +83,7 @@ class TestClassifyRpcError(TestCase):
 
     def test_transient(self):
         for error in (
+            UntrustedResponseError(),
             BadResponseFormat("The response was in an unexpected format"),
             json.JSONDecodeError("Expecting value", "", 0),
         ):

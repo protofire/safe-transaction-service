@@ -7,15 +7,21 @@ import re
 from collections.abc import Iterator
 from enum import Enum
 
-from web3.exceptions import BadResponseFormat
+from web3.exceptions import BadResponseFormat, Web3RPCError
 
 
 class RpcErrorKind(Enum):
     RANGE_TOO_LARGE = "range_too_large"
     RATE_LIMITED = "rate_limited"
-    # Empty or invalid answer: send the same request again
+    # Untrusted answer (empty or invalid body, node behind the range): send it again as is
     TRANSIENT = "transient"
     OTHER = "other"
+
+
+class UntrustedResponseError(Exception):
+    """
+    A node answered, but its answer cannot be trusted
+    """
 
 
 # Node messages rejecting an `eth_getLogs` block range that state the maximum range accepted
@@ -75,7 +81,9 @@ def classify_rpc_error(exception: BaseException) -> tuple[RpcErrorKind, int | No
     :return: kind of error and, for `RANGE_TOO_LARGE`, the maximum range if the node states it
     """
     for error in _exception_chain(exception):
-        if isinstance(error, (BadResponseFormat, json.JSONDecodeError)):
+        if isinstance(
+            error, (UntrustedResponseError, BadResponseFormat, json.JSONDecodeError)
+        ):
             return RpcErrorKind.TRANSIENT, None
         response = getattr(error, "response", None)
         if getattr(response, "status_code", None) == 429:
@@ -87,3 +95,28 @@ def classify_rpc_error(exception: BaseException) -> tuple[RpcErrorKind, int | No
             if match := pattern.search(message):
                 return RpcErrorKind.RANGE_TOO_LARGE, int(match.group(1))
     return RpcErrorKind.OTHER, None
+
+
+def is_retriable_as_is(exception: BaseException) -> bool:
+    """
+    :return: `True` if the same request may work when sent again (throttling or an untrusted
+        answer)
+    """
+    kind, _ = classify_rpc_error(exception)
+    return kind in (RpcErrorKind.RATE_LIMITED, RpcErrorKind.TRANSIENT)
+
+
+def is_batch_rejected(exception: BaseException) -> bool:
+    """
+    :param exception: error raised sending a JSON-RPC batch through web3
+    :return: `True` if the node refused the request for being a batch: one error object for the
+        whole batch (e.g. -32600 "batch not supported") or an HTTP 4xx status. `False` for
+        rate limits, untrusted answers, timeouts, connection errors and 5xx
+    """
+    if classify_rpc_error(exception)[0] != RpcErrorKind.OTHER:
+        return False
+    if isinstance(exception, Web3RPCError):
+        # The error for one of the batched calls has its `id`
+        return (exception.rpc_response or {}).get("id") is None
+    status_code = getattr(getattr(exception, "response", None), "status_code", None)
+    return status_code is not None and 400 <= status_code < 500 and status_code != 408

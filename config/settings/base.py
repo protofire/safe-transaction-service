@@ -675,6 +675,15 @@ ETH_EVENTS_BLOCKS_TO_REINDEX_AGAIN = env.int(
 ETH_EVENTS_GET_LOGS_CONCURRENCY = env.int(
     "ETH_EVENTS_GET_LOGS_CONCURRENCY", default=20
 )  # Number of concurrent requests to `getLogs`
+ETH_EVENTS_GET_LOGS_CHECK_NODE_HEAD = env.bool(
+    "ETH_EVENTS_GET_LOGS_CHECK_NODE_HEAD", default=False
+)  # Reject `eth_getLogs` answers from a node behind the queried range: such a node answers `[]`
+ETH_EMPTY_RESPONSE_RETRIES = env.int(
+    "ETH_EMPTY_RESPONSE_RETRIES", default=0
+)  # Retries for a `null` tx/receipt/block that must exist and for empty, malformed or rate limited batches. `0` keeps today's behaviour
+ETH_EMPTY_RESPONSE_RETRY_DELAY = env.float(
+    "ETH_EMPTY_RESPONSE_RETRY_DELAY", default=0.5
+)  # Seconds before the second of `ETH_EMPTY_RESPONSE_RETRIES`, doubled for every further one up to 30. The first is immediate
 ETH_INDEXER_CLASSIFY_RPC_ERRORS = env.bool(
     "ETH_INDEXER_CLASSIFY_RPC_ERRORS", default=False
 )  # On a node error, adapt the block window to the error (node's range cap, keep it when rate limited, else halve) instead of resetting it to 1 block
