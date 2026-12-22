@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from logging import getLogger
 from typing import Any
 
+from django.conf import settings
 from django.db.models import Min
 
 from celery.exceptions import SoftTimeLimitExceeded
@@ -13,6 +14,7 @@ from requests import Timeout
 from safe_eth.eth import EthereumClient
 from web3.exceptions import Web3RPCError
 
+from ...utils.rpc_errors import RpcErrorKind, classify_rpc_error
 from ..services import IndexingException, IndexService, IndexServiceProvider
 from .element_already_processed_checker import ElementAlreadyProcessedChecker
 
@@ -32,6 +34,9 @@ class EthereumIndexer(ABC):
     So the flow would be `start()` -> `process_addresses` -> `find_revelant_elements` -> `process_elements` ->
     `process_element`
     """
+
+    # Errors in a row keeping the window as it is, before halving it anyway
+    MAX_KEPT_WINDOW_ERRORS = 5
 
     def __init__(
         self,
@@ -75,6 +80,8 @@ class EthereumIndexer(ABC):
         self.query_chunk_size = query_chunk_size
         self.block_auto_process_limit = block_auto_process_limit
         self.element_already_processed_checker = ElementAlreadyProcessedChecker()
+        self.classify_rpc_errors = settings.ETH_INDEXER_CLASSIFY_RPC_ERRORS
+        self.consecutive_kept_window_errors = 0
 
     def _is_processed(
         self, tx_hash: HexStr | bytes, block_hash: HexStr | bytes | None, index: int = 0
@@ -409,6 +416,54 @@ class EthereumIndexer(ABC):
                 )
                 self.block_process_limit = self.block_process_limit_max
 
+    def adjust_block_limit_after_error(self, exception: BaseException) -> None:
+        """
+        Adapt `block_process_limit` to why the node rejected the request:
+          - Range too large and the node states its cap: use the cap, and never exceed it again
+          - Rate limited or untrusted answer: the range is not the problem, keep it. After
+            `MAX_KEPT_WINDOW_ERRORS` in a row, halve it anyway, in case the error was misread
+          - Anything else: halve it
+        """
+        kind, max_range = classify_rpc_error(exception)
+        previous = self.block_process_limit
+        if kind in (RpcErrorKind.RATE_LIMITED, RpcErrorKind.TRANSIENT):
+            self.consecutive_kept_window_errors += 1
+            if self.consecutive_kept_window_errors < self.MAX_KEPT_WINDOW_ERRORS:
+                logger.warning(
+                    "%s: %s, keeping block_process_limit=%d (%d/%d errors in a row)",
+                    self.__class__.__name__,
+                    kind.value,
+                    previous,
+                    self.consecutive_kept_window_errors,
+                    self.MAX_KEPT_WINDOW_ERRORS,
+                )
+                return
+            logger.warning(
+                "%s: %s %d times in a row, halving block_process_limit anyway",
+                self.__class__.__name__,
+                kind.value,
+                self.consecutive_kept_window_errors,
+            )
+        self.consecutive_kept_window_errors = 0
+
+        if kind == RpcErrorKind.RANGE_TOO_LARGE and max_range:
+            self.block_process_limit_max = (
+                min(self.block_process_limit_max, max_range)
+                if self.block_process_limit_max
+                else max_range
+            )
+            self.block_process_limit = min(previous, max_range)
+        if self.block_process_limit == previous:
+            self.block_process_limit = max(previous // 2, 1)
+        logger.info(
+            "%s: %s, block_process_limit set from %d to %d (block_process_limit_max=%d)",
+            self.__class__.__name__,
+            kind.value,
+            previous,
+            self.block_process_limit,
+            self.block_process_limit_max,
+        )
+
     def process_addresses(
         self,
         addresses: set[ChecksumAddress],
@@ -449,13 +504,17 @@ class EthereumIndexer(ABC):
             ValueError,
             Web3RPCError,
         ) as e:
-            self.block_process_limit = 1  # Set back to the very minimum
-            logger.info(
-                "%s: block_process_limit set back to %d",
-                self.__class__.__name__,
-                self.block_process_limit,
-            )
+            if self.classify_rpc_errors:
+                self.adjust_block_limit_after_error(e)
+            else:
+                self.block_process_limit = 1  # Set back to the very minimum
+                logger.info(
+                    "%s: block_process_limit set back to %d",
+                    self.__class__.__name__,
+                    self.block_process_limit,
+                )
             raise e
+        self.consecutive_kept_window_errors = 0
 
         if not self.update_monitored_addresses(
             addresses, from_block_number, to_block_number

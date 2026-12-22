@@ -675,6 +675,9 @@ ETH_EVENTS_BLOCKS_TO_REINDEX_AGAIN = env.int(
 ETH_EVENTS_GET_LOGS_CONCURRENCY = env.int(
     "ETH_EVENTS_GET_LOGS_CONCURRENCY", default=20
 )  # Number of concurrent requests to `getLogs`
+ETH_INDEXER_CLASSIFY_RPC_ERRORS = env.bool(
+    "ETH_INDEXER_CLASSIFY_RPC_ERRORS", default=False
+)  # On a node error, adapt the block window to the error (node's range cap, keep it when rate limited, else halve) instead of resetting it to 1 block
 ETH_EVENTS_QUERY_CHUNK_SIZE = env.int(
     "ETH_EVENTS_QUERY_CHUNK_SIZE", default=1_000
 )  # Number of addresses to use as `getLogs` parameter. `0 == no limit`. By testing `1_000` looks like a good default

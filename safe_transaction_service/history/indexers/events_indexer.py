@@ -15,7 +15,7 @@ from gevent import pool
 from hexbytes import HexBytes
 from safe_eth.util.util import to_0x_hex_str
 from web3.contract.contract import ContractEvent
-from web3.exceptions import LogTopicError
+from web3.exceptions import BadResponseFormat, LogTopicError
 from web3.types import EventData, FilterParams, LogReceipt
 
 from safe_transaction_service.utils.utils import chunks
@@ -151,6 +151,14 @@ class EventsIndexer(EthereumIndexer):
         except OSError as e:
             raise FindRelevantElementsException(
                 f"Request error retrieving events "
+                f"from-block={from_block_number} to-block={to_block_number}"
+            ) from e
+        except BadResponseFormat as e:
+            if not self.classify_rpc_errors:
+                raise
+            # Empty or malformed answer, counted with the errors keeping the window
+            raise FindRelevantElementsException(
+                f"Bad response retrieving events "
                 f"from-block={from_block_number} to-block={to_block_number}"
             ) from e
         except ValueError as e:
