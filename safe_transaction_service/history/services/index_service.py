@@ -1,8 +1,9 @@
 import logging
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Min, Q
 
@@ -11,6 +12,7 @@ from hexbytes import HexBytes
 from safe_eth.eth import EthereumClient, get_auto_ethereum_client
 from safe_eth.util.util import to_0x_hex_str
 
+from ...utils.rpc_errors import is_batch_too_large
 from ..models import (
     EthereumBlock,
     EthereumTx,
@@ -105,6 +107,52 @@ class IndexService:
         from ..indexers.tx_processor import SafeTxProcessor, SafeTxProcessorProvider
 
         self.tx_processor: SafeTxProcessor = SafeTxProcessorProvider()
+
+        # The size the indexers' clients split batches into, lowered when a batch is halved
+        self.eth_txs_rpc_batch_size = settings.ETHEREUM_RPC_BATCH_REQUEST_MAX_SIZE
+        self.eth_txs_rpc_batch_shrink_on_error = (
+            settings.ETH_TXS_RPC_BATCH_SHRINK_ON_ERROR
+        )
+
+    def _fetch_batched(
+        self, items: Sequence[Hash32], fetch_fn: Callable[[Sequence[Hash32]], list]
+    ) -> list:
+        """
+        :param items: hashes to fetch
+        :param fetch_fn: batch `EthereumClient` method, e.g. `get_blocks`
+        :return: results in the same order as `items`, requested in batches of
+            `eth_txs_rpc_batch_size`. With `eth_txs_rpc_batch_shrink_on_error`, a batch the
+            node rejects as too large is halved and retried, and later calls keep the smaller size
+        """
+        batch_size = self.eth_txs_rpc_batch_size
+        if batch_size < 1:
+            return fetch_fn(items)  # Invalid size: the client handles it, as before
+        results = []
+        start = 0
+        while start < len(items):
+            chunk = items[start : start + batch_size]
+            try:
+                chunk_results = fetch_fn(chunk)
+            except ValueError as e:
+                if (
+                    not self.eth_txs_rpc_batch_shrink_on_error
+                    or batch_size <= 1
+                    or not is_batch_too_large(e)
+                ):
+                    raise
+                batch_size //= 2
+                logger.warning(
+                    "Batch request of %d items rejected as too large (%s), retrying with "
+                    "batches of %d",
+                    len(chunk),
+                    type(e).__name__,
+                    batch_size,
+                )
+                continue
+            results.extend(chunk_results)
+            start += len(chunk)
+        self.eth_txs_rpc_batch_size = min(self.eth_txs_rpc_batch_size, batch_size)
+        return results
 
     def get_erc20_721_current_indexing_block_number(self) -> int:
         return IndexingStatusDb.objects.get_erc20_721_indexing_status().block_number
@@ -218,7 +266,7 @@ class IndexService:
         self, block_hashes: set[Hash32]
     ) -> tuple[int, dict[Hash32, EthereumBlock]]:
         block_hashes = list(block_hashes)  # Iterate in a defined order
-        blocks = self.ethereum_client.get_blocks(block_hashes)
+        blocks = self._fetch_batched(block_hashes, self.ethereum_client.get_blocks)
 
         # Validate blocks from RPC
         for block_hash, block in zip(block_hashes, blocks, strict=False):
@@ -281,7 +329,9 @@ class IndexService:
         tx_receipts = []
         for tx_hash, tx_receipt in zip(
             tx_hashes_not_in_db,
-            self.ethereum_client.get_transaction_receipts(tx_hashes_not_in_db),
+            self._fetch_batched(
+                tx_hashes_not_in_db, self.ethereum_client.get_transaction_receipts
+            ),
             strict=False,
         ):
             tx_receipt = tx_receipt or self.ethereum_client.get_transaction_receipt(
@@ -302,7 +352,9 @@ class IndexService:
 
         logger.debug("Got tx receipts. Now getting transactions not on db")
         # Get transactions for hashes not in db
-        fetched_txs = self.ethereum_client.get_transactions(tx_hashes_not_in_db)
+        fetched_txs = self._fetch_batched(
+            tx_hashes_not_in_db, self.ethereum_client.get_transactions
+        )
         block_hashes = set()
         txs = []
         for tx_hash, tx in zip(tx_hashes_not_in_db, fetched_txs, strict=False):
